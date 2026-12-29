@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Validate JSON files
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          paths = sorted(glob.glob("**/*.json", recursive=True))
+          assert paths, "no JSON files found"
+          for path in paths:
+              with open(path, encoding="utf-8") as fh:
+                  json.load(fh)
+              print(f"ok json: {path}")
+          PY
+
+      - name: Validate Python CLI syntax and smoke test
+        run: |
+          python3 -m py_compile bin/harnessctl
+          TMP_HOME="$(mktemp -d)"
+          HOME="$TMP_HOME" python3 bin/harnessctl init >/dev/null
+          HOME="$TMP_HOME" python3 bin/harnessctl state | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for key in ("config", "inbox", "workers", "gh", "usage", "summary"):
+              assert key in data, f"missing key: {key}"
+          print("ok harnessctl state:", sorted(data.keys()))
+          '
+          rm -rf "$TMP_HOME"
+
+      - name: Validate mod JavaScript syntax
+        run: |
+          node --check mods/harness-workers/main.js
+          node --check mods/harness-board/main.js
+          node --check mods/harness-detail/main.js
+
+      - name: Validate install script
+        run: |
+          bash -n install.sh
+          TMP_HOME="$(mktemp -d)"
+          HOME="$TMP_HOME" bash install.sh --dry-run --skip-check >/dev/null
+          HOME="$TMP_HOME" bash install.sh --skip-check >/dev/null
+          test -f "$TMP_HOME/.config/herdr-app/layouts/harness.json"
+          test -f "$TMP_HOME/.config/herdr-app/themes/harness.json"
+          test -x "$TMP_HOME/.local/share/herdr-harness/bin/harnessctl"
+          test -f "$TMP_HOME/.local/share/herdr-harness/config.json"
+          HOME="$TMP_HOME" bash install.sh --uninstall >/dev/null
+          test ! -f "$TMP_HOME/.config/herdr-app/layouts/harness.json"
+          test -f "$TMP_HOME/.local/share/herdr-harness/config.json"
+          rm -rf "$TMP_HOME"

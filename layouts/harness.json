@@ -1,0 +1,132 @@
+{
+  "id": "root",
+  "title": "Equinox",
+  "preview": "layouts/harness.svg",
+  "type": "row",
+  "titlebar": "none",
+  "traffic_lights": [12, 16],
+  "theme": "harness",
+  "font": "JetBrains Mono",
+  "font_size": 13.5,
+  "font_weight": 400,
+  "font_weight_bold": 600,
+  "ui_font": "Space Grotesk",
+  "terminal_line_height": 1.15,
+  "terminal_padding": [14, 16],
+  "background": "canvas",
+  "divider": {
+    "width": 1,
+    "color": "border"
+  },
+  "children": [
+    {
+      "id": "workers-sidebar",
+      "type": "column",
+      "size": {
+        "px": 272
+      },
+      "min": 216,
+      "max": 420,
+      "background": "chrome",
+      "children": [
+        {
+          "id": "workers",
+          "type": "block",
+          "content": {
+            "mod": "harness-workers",
+            "props": {
+              "role": "sidebar",
+              "maxWorkers": 20
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "center",
+      "type": "column",
+      "size": {
+        "weight": 3
+      },
+      "min": 420,
+      "resizable": false,
+      "background": "background",
+      "divider": {
+        "width": 1,
+        "color": "border"
+      },
+      "children": [
+        {
+          "id": "center-header",
+          "type": "block",
+          "size": {
+            "px": 42
+          },
+          "window_drag": true,
+          "content": {
+            "mod": "harness-workers",
+            "props": {
+              "role": "header"
+            }
+          }
+        },
+        {
+          "id": "center-view",
+          "type": "stack",
+          "active": "agent-view",
+          "children": [
+            {
+              "id": "agent-view",
+              "type": "block",
+              "content": {
+                "agent": "focused"
+              }
+            },
+            {
+              "id": "tab-view",
+              "type": "block",
+              "content": {
+                "tab": "active",
+                "pane": {
+                  "gap": 1,
+                  "background": "background",
+                  "lone": false,
+                  "border": {
+                    "width": 1,
+                    "color": "border"
+                  },
+                  "focus": {
+                    "width": 1,
+                    "color": "accent"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "board-panel",
+      "type": "column",
+      "size": {
+        "px": 468
+      },
+      "min": 360,
+      "max": 880,
+      "background": "chrome",
+      "children": [
+        {
+          "id": "board",
+          "type": "block",
+          "content": {
+            "mod": "harness-board",
+            "props": {
+              "tabs": ["inbox", "kanban", "pr", "issues", "stats"]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

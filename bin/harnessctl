@@ -1,0 +1,1072 @@
+#!/usr/bin/env python3
+"""Local state store, GitHub collector, and real token usage scanner for Herdr Harness."""
+import argparse
+import datetime
+import glob
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+import uuid
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".local", "share", "herdr-harness")
+CONFIG_PATH = os.path.join(BASE, "config.json")
+EVENTS_PATH = os.path.join(BASE, "state.jsonl")
+WORKERS_DIR = os.path.join(BASE, "workers")
+GH_CACHE_PATH = os.path.join(BASE, "gh-cache.json")
+USAGE_CACHE_PATH = os.path.join(BASE, "usage-cache.json")
+
+DEFAULT_ROSTER = [
+    {"id": "luna", "name": "Luna", "specialty": "documents", "summary": "Docs, specs, ADRs, README", "template": "luna", "cli": "claude"},
+    {"id": "veronica", "name": "Veronica", "specialty": "frontend", "summary": "UI, components, a11y, styling", "template": "veronica", "cli": "claude"},
+    {"id": "clara", "name": "Clara", "specialty": "backend", "summary": "APIs, logic, auth, services", "template": "clara", "cli": "claude"},
+    {"id": "may", "name": "May", "specialty": "qa", "summary": "Tests, edge cases, verification", "template": "may", "cli": "claude"},
+    {"id": "axie", "name": "Axie", "specialty": "database", "summary": "Schemas, migrations, SQL, RLS", "template": "axie", "cli": "claude"},
+    {"id": "claire", "name": "Claire", "specialty": "reviewer", "summary": "PR & code review (read-only)", "template": "claire", "cli": "claude"},
+    {"id": "eve", "name": "Eve", "specialty": "security", "summary": "OWASP, auth, deps, secrets", "template": "eve", "cli": "claude"},
+    {"id": "cleo", "name": "Cleo", "specialty": "devops", "summary": "Docker, CI/CD, deploy, logs", "template": "cleo", "cli": "claude"},
+    {"id": "watson", "name": "Watson", "specialty": "debugger", "summary": "Root cause, profiling, CWV", "template": "watson", "cli": "claude"},
+    {"id": "ayla", "name": "Ayla", "specialty": "research", "summary": "Docs lookup, spikes, compare", "template": "ayla", "cli": "claude"},
+    {"id": "alice", "name": "Alice", "specialty": "architect", "summary": "Specs, contracts, task plans", "template": "alice", "cli": "claude"},
+    {"id": "vallen", "name": "Vallen", "specialty": "release", "summary": "Git hygiene, tags, releases", "template": "vallen", "cli": "claude"},
+]
+
+DEFAULT_PRICING = {
+    "claude-opus-5-6": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0, "cache_write_1h": 8.0},
+    "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0, "cache_write_1h": 8.0},
+    "claude-sonnet-5-6": {"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write_5m": 2.5, "cache_write_1h": 4.0},
+    "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write_5m": 2.5, "cache_write_1h": 4.0},
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.20},
+    "gemini-4-carbon": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0, "cache_write_1h": 5.0},
+    "gemini-4-neon": {"input": 3.0, "output": 15.0, "cache_read": 0.15, "cache_write_5m": 3.75, "cache_write_1h": 3.75},
+    "gemini-4-hydrogen": {"input": 1.50, "output": 7.50, "cache_read": 0.075, "cache_write_5m": 1.875, "cache_write_1h": 1.875},
+    "gemini-helium": {"input": 1.50, "output": 7.50, "cache_read": 0.075, "cache_write_5m": 1.875, "cache_write_1h": 1.875},
+    "deepseek-v4.1-flash-free": {"input": 0.0, "output": 0.0, "cache_read": 0.0, "cache_write_5m": 0.0, "cache_write_1h": 0.0},
+    "deepseek-v4.1-flash": {"input": 0.30, "output": 1.20, "cache_read": 0.006, "cache_write_5m": 0.30, "cache_write_1h": 0.30},
+    "deepseek-v4-flash": {"input": 0.30, "output": 1.20, "cache_read": 0.006, "cache_write_5m": 0.30, "cache_write_1h": 0.30},
+    "glm-5.3-flash": {"input": 0.15, "output": 0.50, "cache_read": 0.03, "cache_write_5m": 0.15, "cache_write_1h": 0.15},
+    "minimax-m3.1-flash": {"input": 0.15, "output": 0.60, "cache_read": 0.015, "cache_write_5m": 0.15, "cache_write_1h": 0.15},
+}
+
+DEFAULT_CONFIG = {
+    "coordinator_name": "Stella",
+    "coordinator_id": "stella",
+    "max_workers": 20,
+    "coordinator_template": "stella",
+    "worker_template": "worker",
+    "default_cli": "agy",
+    "gh_poll_seconds": 120,
+    "usage_days": 14,
+    "held_connectors": ["slack", "teams", "jira"],
+    "pricing": DEFAULT_PRICING,
+    "roster": DEFAULT_ROSTER,
+}
+
+
+def lookup_price(model, pricing):
+    if not model:
+        return None
+    low = str(model).lower()
+    tail = low.split("/")[-1]
+    keys = sorted(pricing.keys(), key=len, reverse=True)
+    for candidate in (low, tail):
+        for k in keys:
+            kl = k.lower()
+            if candidate == kl or candidate.startswith(kl):
+                return pricing[k]
+    return None
+
+
+def estimate_cost(model, inp, out, cache_read, cw_5m, cw_1h, recorded_cost, pricing):
+    rate = lookup_price(model, pricing)
+    if rate is not None:
+        return (
+            (inp * float(rate.get("input") or 0.0))
+            + (out * float(rate.get("output") or 0.0))
+            + (cache_read * float(rate.get("cache_read") or 0.0))
+            + (cw_5m * float(rate.get("cache_write_5m") or rate.get("input") or 0.0))
+            + (cw_1h * float(rate.get("cache_write_1h") or rate.get("cache_write_5m") or rate.get("input") or 0.0))
+        ) / 1_000_000.0, True
+    if recorded_cost is not None and recorded_cost > 0:
+        return float(recorded_cost), True
+    return None, False
+
+
+def now_iso():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def ensure_dirs():
+    os.makedirs(WORKERS_DIR, exist_ok=True)
+    if not os.path.exists(CONFIG_PATH):
+        atomic_write_json(CONFIG_PATH, DEFAULT_CONFIG)
+    if not os.path.exists(EVENTS_PATH):
+        with open(EVENTS_PATH, "a", encoding="utf-8"):
+            pass
+
+
+def atomic_write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def read_json(path, fallback=None):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return fallback
+
+
+def load_config():
+    ensure_dirs()
+    cfg = dict(DEFAULT_CONFIG)
+    saved = read_json(CONFIG_PATH, {})
+    if isinstance(saved, dict):
+        cfg.update(saved)
+    return cfg
+
+
+def append_event(event_type, payload):
+    ensure_dirs()
+    record = {"type": event_type, "ts": now_iso(), **payload}
+    with open(EVENTS_PATH, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return record
+
+
+def load_inbox():
+    ensure_dirs()
+    items = {}
+    with open(EVENTS_PATH, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            t = ev.get("type")
+            if t == "inbox.upsert" and ev.get("id"):
+                prev = items.get(ev["id"], {})
+                merged = {**prev, **{k: v for k, v in ev.items() if k != "type"}}
+                merged.setdefault("options", [])
+                merged.setdefault("status", "pending")
+                items[ev["id"]] = merged
+            elif t == "inbox.resolve" and ev.get("id") in items:
+                item = items[ev["id"]]
+                item["status"] = ev.get("status", "dispatched")
+                item["updated_at"] = ev.get("ts")
+                if ev.get("choice") is not None:
+                    item["choice"] = ev["choice"]
+                if ev.get("note") is not None:
+                    item["note"] = ev["note"]
+            elif t == "inbox.delete" and ev.get("id"):
+                items.pop(ev["id"], None)
+    order = {"pending": 0, "dispatched": 1, "resolved": 2}
+    return sorted(
+        items.values(),
+        key=lambda x: (
+            order.get(x.get("status", "pending"), 9),
+            x.get("source") != "worker",
+            -(datetime.datetime.fromisoformat(x["ts"]).timestamp() if x.get("ts") else 0),
+        ),
+    )
+
+
+def worker_path(worker_id):
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in worker_id)
+    return os.path.join(WORKERS_DIR, f"{safe}.json")
+
+
+def load_worker(worker_id):
+    p = worker_path(worker_id)
+    data = read_json(p)
+    if isinstance(data, dict):
+        return data
+    return {
+        "id": worker_id,
+        "name": worker_id,
+        "project": worker_id,
+        "cwd": "",
+        "task_id": None,
+        "kanban_col": "queued",
+        "release_state": "none",
+        "summary": "",
+        "prompts": [],
+        "lineage": [],
+        "usage": {"input_tokens": 0, "output_tokens": 0, "cache_tokens": 0, "cost_usd": None, "source": "unknown"},
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+    }
+
+
+def load_workers():
+    ensure_dirs()
+    out = []
+    for name in sorted(os.listdir(WORKERS_DIR)):
+        if not name.endswith(".json"):
+            continue
+        w = read_json(os.path.join(WORKERS_DIR, name))
+        if isinstance(w, dict) and w.get("id"):
+            out.append(w)
+    out.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
+    return out
+
+
+def parse_iso_local_date(ts_str):
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+        return dt.astimezone().date()
+    except Exception:
+        return None
+
+
+def calc_cache_hit_pct(inp, cache_read, cache_write=0):
+    denom = float(inp or 0) + float(cache_read or 0) + float(cache_write or 0)
+    if denom <= 0:
+        return None
+    return round((float(cache_read or 0) / denom) * 100.0, 1)
+
+
+def project_label(cwd):
+    if not cwd:
+        return "unspecified"
+    norm = os.path.normpath(str(cwd))
+    if norm == os.path.normpath(HOME):
+        return "~"
+    return os.path.basename(norm) or norm
+
+
+def bucket_series(series, max_bars=28):
+    if len(series) <= max_bars:
+        return [
+            {
+                "label": r["date"],
+                "from": r["date"],
+                "to": r["date"],
+                "input": r["input"],
+                "output": r["output"],
+                "cache_read": r["cache_read"],
+                "cache_write": r["cache_write"],
+                "cache": r["cache"],
+                "total": r["total"],
+                "est_cost_usd": round(r["est_cost_usd"], 4) if r["has_cost"] else None,
+                "has_cost": r["has_cost"],
+                "cache_hit_pct": calc_cache_hit_pct(r["input"], r["cache_read"], r["cache_write"]),
+                "claude_total": r["claude_total"],
+                "opencode_total": r["opencode_total"],
+                "gemini_total": r["gemini_total"],
+                "messages": r["messages"],
+            }
+            for r in series
+        ]
+    step = (len(series) + max_bars - 1) // max_bars
+    buckets = []
+    for i in range(0, len(series), step):
+        chunk = series[i:i + step]
+        inp = sum(x["input"] for x in chunk)
+        cr = sum(x["cache_read"] for x in chunk)
+        cw = sum(x["cache_write"] for x in chunk)
+        has_cost = any(x["has_cost"] for x in chunk)
+        buckets.append({
+            "label": chunk[0]["date"],
+            "from": chunk[0]["date"],
+            "to": chunk[-1]["date"],
+            "input": inp,
+            "output": sum(x["output"] for x in chunk),
+            "cache_read": cr,
+            "cache_write": cw,
+            "cache": sum(x["cache"] for x in chunk),
+            "total": sum(x["total"] for x in chunk),
+            "est_cost_usd": round(sum(x["est_cost_usd"] for x in chunk), 4) if has_cost else None,
+            "has_cost": has_cost,
+            "cache_hit_pct": calc_cache_hit_pct(inp, cr, cw),
+            "claude_total": sum(x["claude_total"] for x in chunk),
+            "opencode_total": sum(x["opencode_total"] for x in chunk),
+            "gemini_total": sum(x["gemini_total"] for x in chunk),
+            "messages": sum(x["messages"] for x in chunk),
+        })
+    return buckets
+
+
+def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
+    today = datetime.datetime.now().astimezone().date()
+    if from_str or to_str:
+        start_date = datetime.date.fromisoformat(from_str) if from_str else datetime.date(2020, 1, 1)
+        end_date = datetime.date.fromisoformat(to_str) if to_str else today
+        if start_date > end_date:
+            start_date, end_date = end_date, start_date
+        label = "custom"
+    elif range_name == "all":
+        start_date = None
+        end_date = today
+        label = "all"
+    else:
+        presets = {"7d": 7, "14d": 14, "30d": 30, "90d": 90}
+        n = presets.get(range_name) if range_name in presets else (int(days) if days else 14)
+        n = max(1, min(3650, n))
+        start_date = today - datetime.timedelta(days=n - 1)
+        end_date = today
+        label = range_name if range_name in presets else f"{n}d"
+
+    cfg = load_config()
+    pricing = cfg.get("pricing") if isinstance(cfg.get("pricing"), dict) else DEFAULT_PRICING
+    records = []  # (source, date_obj, model, inp, out, cache_read, cw_5m, cw_1h, recorded_cost, project)
+
+    # 1. Claude Code JSONL transcripts (dedupe streaming chunks by message.id)
+    claude_root = os.path.join(HOME, ".claude", "projects")
+    sources_available = []
+    if os.path.isdir(claude_root):
+        sources_available.append("claude")
+        cutoff_ts = datetime.datetime.combine(start_date, datetime.time.min).astimezone().timestamp() - 86400 if start_date else 0
+        seen = {}
+        files = []
+        for pattern in (os.path.join(claude_root, "*", "*.jsonl"), os.path.join(claude_root, "*", "*", "subagents", "*.jsonl")):
+            for path in glob.glob(pattern):
+                try:
+                    if os.path.getmtime(path) >= cutoff_ts:
+                        files.append(path)
+                except OSError:
+                    continue
+        for path in files:
+            file_cwd = ""
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    for line in fh:
+                        if '"cwd"' in line and '"usage"' not in line:
+                            try:
+                                j0 = json.loads(line)
+                                if j0.get("cwd"):
+                                    file_cwd = str(j0["cwd"])
+                            except Exception:
+                                pass
+                            continue
+                        if '"usage"' not in line:
+                            continue
+                        try:
+                            j = json.loads(line)
+                        except Exception:
+                            continue
+                        if j.get("cwd"):
+                            file_cwd = str(j["cwd"])
+                        msg = j.get("message")
+                        if not isinstance(msg, dict):
+                            continue
+                        usage = msg.get("usage")
+                        if not isinstance(usage, dict):
+                            continue
+                        d = parse_iso_local_date(j.get("timestamp"))
+                        if d is None or d > end_date or (start_date and d < start_date):
+                            continue
+                        mid = msg.get("id") or f"{path}:{j.get('uuid') or j.get('timestamp')}"
+                        inp = int(usage.get("input_tokens") or 0)
+                        out = int(usage.get("output_tokens") or 0)
+                        cr = int(usage.get("cache_read_input_tokens") or 0)
+                        cc_obj = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
+                        cw_5m = int(cc_obj.get("ephemeral_5m_input_tokens") or 0)
+                        cw_1h = int(cc_obj.get("ephemeral_1h_input_tokens") or 0)
+                        cw_total = int(usage.get("cache_creation_input_tokens") or 0)
+                        if cw_5m + cw_1h == 0 and cw_total > 0:
+                            cw_5m = cw_total
+                        prev = seen.get(mid)
+                        if prev is None or (inp + out + cr + cw_5m + cw_1h) >= (prev[2] + prev[3] + prev[4] + prev[5] + prev[6]):
+                            seen[mid] = (d, msg.get("model") or "claude", inp, out, cr, cw_5m, cw_1h, project_label(file_cwd))
+            except OSError:
+                continue
+        for d, model, inp, out, cr, cw_5m, cw_1h, proj in seen.values():
+            records.append(("claude", d, model, inp, out, cr, cw_5m, cw_1h, None, proj))
+
+    # 2. OpenCode SQLite DB (read-only)
+    oc_db = os.path.join(HOME, ".local", "share", "opencode", "opencode.db")
+    if os.path.isfile(oc_db):
+        sources_available.append("opencode")
+        cutoff_ms = int(datetime.datetime.combine(start_date, datetime.time.min).astimezone().timestamp() * 1000) if start_date else 0
+        try:
+            con = sqlite3.connect(f"file:{oc_db}?mode=ro", uri=True, timeout=3.0)
+            try:
+                cur = con.execute(
+                    "SELECT m.time_created, m.data, s.directory FROM session_message m LEFT JOIN session_v2 s ON m.session_id = s.id WHERE m.type='assistant' AND m.time_created >= ?",
+                    (cutoff_ms,),
+                )
+                for ts_ms, raw, s_dir in cur:
+                    try:
+                        d = datetime.datetime.fromtimestamp(ts_ms / 1000.0).astimezone().date()
+                    except Exception:
+                        continue
+                    if d > end_date or (start_date and d < start_date):
+                        continue
+                    try:
+                        data = json.loads(raw)
+                    except Exception:
+                        continue
+                    tok = data.get("tokens")
+                    if not isinstance(tok, dict):
+                        continue
+                    inp = int(tok.get("input") or 0)
+                    out = int(tok.get("output") or 0) + int(tok.get("reasoning") or 0)
+                    cache_obj = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+                    cr = int(cache_obj.get("read") or 0)
+                    cw = int(cache_obj.get("write") or 0)
+                    model_obj = data.get("model") if isinstance(data.get("model"), dict) else {}
+                    model = model_obj.get("id") or data.get("modelID") or "opencode"
+                    cost = data.get("cost")
+                    cost_val = float(cost) if isinstance(cost, (int, float)) else None
+                    records.append(("opencode", d, model, inp, out, cr, cw, 0, cost_val, project_label(s_dir)))
+            finally:
+                con.close()
+        except Exception:
+            pass
+
+    # 3. Gemini / Antigravity transcripts (~/.gemini/*/brain/*/.system_generated/logs/transcript.jsonl)
+    gem_files = glob.glob(os.path.join(HOME, ".gemini", "*", "brain", "*", ".system_generated", "logs", "transcript.jsonl"))
+    if gem_files:
+        sources_available.append("gemini")
+        gem_cwd_map = {}
+        hist_path = os.path.join(HOME, ".gemini", "antigravity-cli", "history.jsonl")
+        if os.path.isfile(hist_path):
+            try:
+                with open(hist_path, "r", encoding="utf-8", errors="ignore") as hfh:
+                    for line in hfh:
+                        if '"conversationId"' not in line or '"workspace"' not in line:
+                            continue
+                        try:
+                            hj = json.loads(line)
+                            cid = hj.get("conversationId")
+                            ws = hj.get("workspace")
+                            if cid and ws:
+                                gem_cwd_map[str(cid)] = str(ws)
+                        except Exception:
+                            continue
+            except OSError:
+                pass
+        cutoff_ts = datetime.datetime.combine(start_date, datetime.time.min).astimezone().timestamp() - 86400 if start_date else 0
+        seen_gem = {}
+        for path in gem_files:
+            try:
+                if os.path.getmtime(path) < cutoff_ts:
+                    continue
+            except OSError:
+                continue
+            conv_id = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(path))))
+            proj = project_label(gem_cwd_map.get(conv_id, ""))
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    for line in fh:
+                        if '"input_tokens"' not in line and '"output_tokens"' not in line:
+                            continue
+                        try:
+                            j = json.loads(line)
+                        except Exception:
+                            continue
+                        inp = j.get("input_tokens")
+                        out = j.get("output_tokens")
+                        if not isinstance(inp, (int, float)) and not isinstance(out, (int, float)):
+                            continue
+                        d = parse_iso_local_date(j.get("created_at"))
+                        if d is None or d > end_date or (start_date and d < start_date):
+                            continue
+                        key = (conv_id, j.get("step_index"), j.get("created_at"))
+                        if key in seen_gem:
+                            continue
+                        seen_gem[key] = (
+                            d,
+                            j.get("model") or "gemini",
+                            int(inp or 0),
+                            int(out or 0),
+                            int(j.get("cache_read_tokens") or 0),
+                            proj,
+                        )
+            except OSError:
+                continue
+        for d, model, inp, out, cr, proj in seen_gem.values():
+            records.append(("gemini", d, model, inp, out, cr, 0, 0, None, proj))
+
+    if start_date is None:
+        if records:
+            start_date = min(r[1] for r in records)
+        else:
+            start_date = today - datetime.timedelta(days=13)
+
+    day_count = max(1, (end_date - start_date).days + 1)
+    by_day = {}
+    for i in range(day_count):
+        d = (start_date + datetime.timedelta(days=i)).isoformat()
+        by_day[d] = {
+            "date": d, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "total": 0,
+            "est_cost_usd": 0.0, "has_cost": False,
+            "claude_total": 0, "opencode_total": 0, "gemini_total": 0, "messages": 0,
+        }
+    by_model = {}
+    by_project = {}
+    by_source = {
+        s: {"source": s, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "total": 0, "est_cost_usd": 0.0, "has_cost": False, "has_unpriced": False, "messages": 0}
+        for s in ("claude", "opencode", "gemini")
+    }
+    unpriced_models = set()
+
+    for source, d, model, inp, out, cr, cw_5m, cw_1h, rec_cost, proj in records:
+        day_str = d.isoformat()
+        if day_str not in by_day:
+            continue
+        cw = cw_5m + cw_1h
+        cache = cr + cw
+        total = inp + out
+        est_val, priced = estimate_cost(model, inp, out, cr, cw_5m, cw_1h, rec_cost, pricing)
+        rec = by_day[day_str]
+        rec["input"] += inp
+        rec["output"] += out
+        rec["cache_read"] += cr
+        rec["cache_write"] += cw
+        rec["cache"] += cache
+        rec["total"] += total
+        rec["messages"] += 1
+        rec[f"{source}_total"] += total
+        if priced and est_val is not None:
+            rec["est_cost_usd"] += est_val
+            rec["has_cost"] = True
+        src = by_source[source]
+        src["input"] += inp
+        src["output"] += out
+        src["cache_read"] += cr
+        src["cache_write"] += cw
+        src["cache"] += cache
+        src["total"] += total
+        src["messages"] += 1
+        if priced and est_val is not None:
+            src["est_cost_usd"] += est_val
+            src["has_cost"] = True
+        elif total > 0 or cache > 0:
+            src["has_unpriced"] = True
+        mkey = model or "unknown"
+        mrec = by_model.setdefault(mkey, {"model": mkey, "source": source, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "total": 0, "est_cost_usd": 0.0, "priced": False, "messages": 0})
+        mrec["input"] += inp
+        mrec["output"] += out
+        mrec["cache_read"] += cr
+        mrec["cache_write"] += cw
+        mrec["cache"] += cache
+        mrec["total"] += total
+        mrec["messages"] += 1
+        if priced and est_val is not None:
+            mrec["est_cost_usd"] += est_val
+            mrec["priced"] = True
+        elif total > 0 or cache > 0:
+            unpriced_models.add(mkey)
+        pkey = proj or "unspecified"
+        prec = by_project.setdefault(pkey, {"project": pkey, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "total": 0, "est_cost_usd": 0.0, "has_cost": False, "has_unpriced": False, "messages": 0, "sources": set()})
+        prec["input"] += inp
+        prec["output"] += out
+        prec["cache_read"] += cr
+        prec["cache_write"] += cw
+        prec["cache"] += cache
+        prec["total"] += total
+        prec["messages"] += 1
+        prec["sources"].add(source)
+        if priced and est_val is not None:
+            prec["est_cost_usd"] += est_val
+            prec["has_cost"] = True
+        elif total > 0 or cache > 0:
+            prec["has_unpriced"] = True
+
+    series = [by_day[k] for k in sorted(by_day.keys())]
+    chart_series = bucket_series(series, max_bars=28)
+    models = sorted(
+        [
+            {
+                **m,
+                "cache_hit_pct": calc_cache_hit_pct(m["input"], m["cache_read"], m["cache_write"]),
+                "est_cost_usd": round(m["est_cost_usd"], 4) if m["priced"] else None,
+            }
+            for m in by_model.values()
+            if m["total"] > 0 or m["cache"] > 0
+        ],
+        key=lambda x: x["total"] + x["cache"] * 0.0,
+        reverse=True,
+    )[:12]
+    projects = sorted(
+        [
+            {
+                **p,
+                "sources": sorted(p["sources"]),
+                "cache_hit_pct": calc_cache_hit_pct(p["input"], p["cache_read"], p["cache_write"]),
+                "est_cost_usd": round(p["est_cost_usd"], 4) if p["has_cost"] else None,
+            }
+            for p in by_project.values()
+            if p["total"] > 0 or p["cache"] > 0
+        ],
+        key=lambda x: (x["est_cost_usd"] or 0.0, x["total"]),
+        reverse=True,
+    )[:12]
+    src_out = [
+        {
+            **by_source[s],
+            "cache_hit_pct": calc_cache_hit_pct(by_source[s]["input"], by_source[s]["cache_read"], by_source[s]["cache_write"]),
+            "est_cost_usd": round(by_source[s]["est_cost_usd"], 4) if by_source[s]["has_cost"] else None,
+        }
+        for s in sources_available
+    ]
+    today_str = today.isoformat()
+    today_rec = by_day.get(today_str, {"date": today_str, "total": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "messages": 0, "est_cost_usd": 0.0, "has_cost": False})
+    total_input = sum(r["input"] for r in series)
+    total_output = sum(r["output"] for r in series)
+    total_cache_read = sum(r["cache_read"] for r in series)
+    total_cache_write = sum(r["cache_write"] for r in series)
+    total_cache = total_cache_read + total_cache_write
+    total_tokens = total_input + total_output
+    total_messages = sum(r["messages"] for r in series)
+    est_cost_total = sum(r["est_cost_usd"] for r in series) if any(r["has_cost"] for r in series) else None
+
+    result = {
+        "updated_at": now_iso(),
+        "range": label,
+        "from_date": start_date.isoformat(),
+        "to_date": end_date.isoformat(),
+        "days": day_count,
+        "sources_available": sources_available,
+        "series": series,
+        "chart_series": chart_series,
+        "today": today_rec,
+        "totals": {
+            "tokens": total_tokens,
+            "input": total_input,
+            "output": total_output,
+            "cache_read": total_cache_read,
+            "cache_write": total_cache_write,
+            "cache": total_cache,
+            "cache_hit_pct": calc_cache_hit_pct(total_input, total_cache_read, total_cache_write),
+            "messages": total_messages,
+            "est_cost_usd": round(est_cost_total, 4) if est_cost_total is not None else None,
+            "unpriced_models": sorted(unpriced_models),
+        },
+        "by_source": src_out,
+        "by_model": models,
+        "by_project": projects,
+        "note": "API-equivalent estimated cost from config.json pricing (unpriced custom aliases excluded).",
+    }
+    atomic_write_json(USAGE_CACHE_PATH, result)
+    return result
+
+
+def format_usage_export(usage, fmt):
+    totals = usage.get("totals") or {}
+    rng = usage.get("range") or "custom"
+    fdate = usage.get("from_date") or ""
+    tdate = usage.get("to_date") or ""
+    if fmt == "json":
+        return json.dumps(usage, ensure_ascii=False, indent=2) + "\n"
+    if fmt == "csv":
+        lines = ["date,input,output,cache_read,cache_write,total,cache_hit_pct,est_cost_usd,messages,claude_total,opencode_total,gemini_total"]
+        for r in usage.get("series") or []:
+            hit = calc_cache_hit_pct(r.get("input", 0), r.get("cache_read", 0), r.get("cache_write", 0))
+            cost = f"{r['est_cost_usd']:.4f}" if r.get("has_cost") else ""
+            lines.append(",".join([
+                str(r.get("date", "")),
+                str(r.get("input", 0)),
+                str(r.get("output", 0)),
+                str(r.get("cache_read", 0)),
+                str(r.get("cache_write", 0)),
+                str(r.get("total", 0)),
+                "" if hit is None else str(hit),
+                cost,
+                str(r.get("messages", 0)),
+                str(r.get("claude_total", 0)),
+                str(r.get("opencode_total", 0)),
+                str(r.get("gemini_total", 0)),
+            ]))
+        return "\n".join(lines) + "\n"
+    # markdown
+    def _usd(v):
+        return "—" if v is None else f"${float(v):.2f}"
+    def _pct(v):
+        return "—" if v is None else f"{v:.1f}%"
+    lines = [
+        f"# Equinox Usage Summary ({rng}: {fdate} → {tdate})",
+        "",
+        f"- **Tokens (in+out):** {int(totals.get('tokens') or 0):,} (in {int(totals.get('input') or 0):,} / out {int(totals.get('output') or 0):,})",
+        f"- **Cached:** {int(totals.get('cache') or 0):,} (read {int(totals.get('cache_read') or 0):,} / write {int(totals.get('cache_write') or 0):,}, hit {_pct(totals.get('cache_hit_pct'))})",
+        f"- **Est. cost (API equiv.):** {_usd(totals.get('est_cost_usd'))}",
+        f"- **Turns:** {int(totals.get('messages') or 0):,}",
+        "",
+        "## By agent",
+        "| Agent | Turns | Input | Output | Cached | Hit % | Est. cost |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for s in usage.get("by_source") or []:
+        plus = "+" if s.get("has_unpriced") and s.get("est_cost_usd") is not None else ""
+        lines.append(f"| {s['source']} | {s['messages']:,} | {s['input']:,} | {s['output']:,} | {s['cache']:,} | {_pct(s.get('cache_hit_pct'))} | {_usd(s.get('est_cost_usd'))}{plus} |")
+    lines += [
+        "",
+        "## By project",
+        "| Project | Turns | In+Out | Cached | Hit % | Est. cost |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for p in usage.get("by_project") or []:
+        plus = "+" if p.get("has_unpriced") and p.get("est_cost_usd") is not None else ""
+        lines.append(f"| {p['project']} | {p['messages']:,} | {p['total']:,} | {p['cache']:,} | {_pct(p.get('cache_hit_pct'))} | {_usd(p.get('est_cost_usd'))}{plus} |")
+    lines += [
+        "",
+        "## By model",
+        "| Model | Agent | In+Out | Cached | Hit % | Est. cost |",
+        "|---|---|---:|---:|---:|---:|",
+    ]
+    for m in usage.get("by_model") or []:
+        lines.append(f"| {m['model']} | {m['source']} | {m['total']:,} | {m['cache']:,} | {_pct(m.get('cache_hit_pct'))} | {_usd(m.get('est_cost_usd'))} |")
+    unp = totals.get("unpriced_models") or []
+    if unp:
+        lines += ["", f"_Unpriced models: {', '.join(unp)}_"]
+    return "\n".join(lines) + "\n"
+
+
+def run_gh_json(args):
+    try:
+        proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=25)
+        if proc.returncode != 0:
+            return None, (proc.stderr.strip() or f"gh exited {proc.returncode}")
+        return json.loads(proc.stdout or "[]"), None
+    except FileNotFoundError:
+        return None, "gh CLI not found"
+    except Exception as exc:
+        return None, str(exc)
+
+
+def sync_gh():
+    prs_raw, pr_err = run_gh_json([
+        "search", "prs", "--review-requested=@me", "--state=open", "--limit", "30",
+        "--json", "number,title,repository,author,url,updatedAt,isDraft",
+    ])
+    assigned_raw, as_err = run_gh_json([
+        "search", "issues", "--assignee=@me", "--state=open", "--limit", "30",
+        "--json", "number,title,repository,url,updatedAt,labels,author",
+    ])
+    created_raw, cr_err = run_gh_json([
+        "search", "issues", "--author=@me", "--state=open", "--limit", "30",
+        "--json", "number,title,repository,url,updatedAt,labels,author",
+    ])
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    stale_cutoff = now - datetime.timedelta(days=30)
+
+    def normalize_issue(it, bucket):
+        repo_name = (it.get("repository") or {}).get("nameWithOwner") or ""
+        upd = it.get("updatedAt") or ""
+        is_stale = False
+        try:
+            dt = datetime.datetime.fromisoformat(upd.replace("Z", "+00:00"))
+            is_stale = dt < stale_cutoff
+        except Exception:
+            pass
+        return {
+            "bucket": bucket,
+            "number": it.get("number"),
+            "title": it.get("title") or "",
+            "repo": repo_name,
+            "url": it.get("url") or "",
+            "updated_at": upd,
+            "stale": is_stale,
+            "author": (it.get("author") or {}).get("login") or "",
+            "labels": [l.get("name") for l in (it.get("labels") or []) if isinstance(l, dict) and l.get("name")][:4],
+        }
+
+    prs = [
+        {
+            "number": it.get("number"),
+            "title": it.get("title") or "",
+            "repo": (it.get("repository") or {}).get("nameWithOwner") or "",
+            "author": (it.get("author") or {}).get("login") or "",
+            "url": it.get("url") or "",
+            "updated_at": it.get("updatedAt") or "",
+            "draft": bool(it.get("isDraft")),
+        }
+        for it in (prs_raw or [])
+    ]
+
+    seen_issues = set()
+    issues = []
+    for bucket, raw in (("assigned", assigned_raw or []), ("created", created_raw or [])):
+        for it in raw:
+            key = it.get("url") or f"{(it.get('repository') or {}).get('nameWithOwner')}#{it.get('number')}"
+            if key in seen_issues:
+                continue
+            seen_issues.add(key)
+            issues.append(normalize_issue(it, bucket))
+
+    errors = [e for e in (pr_err, as_err, cr_err) if e]
+    result = {
+        "updated_at": now_iso(),
+        "prs": prs,
+        "issues": issues,
+        "error": "; ".join(dict.fromkeys(errors)) if errors else None,
+    }
+    atomic_write_json(GH_CACHE_PATH, result)
+    return result
+
+
+def build_state():
+    cfg = load_config()
+    inbox = load_inbox()
+    workers = load_workers()
+    gh = read_json(GH_CACHE_PATH, {"updated_at": None, "prs": [], "issues": [], "error": None})
+    usage = read_json(USAGE_CACHE_PATH, None)
+    return {
+        "config": cfg,
+        "inbox": inbox,
+        "workers": workers,
+        "gh": gh,
+        "usage": usage,
+        "summary": {
+            "inbox_pending": sum(1 for i in inbox if i.get("status") == "pending"),
+            "workers_tracked": len(workers),
+            "prs_open": len(gh.get("prs") or []),
+            "issues_open": len(gh.get("issues") or []),
+            "issues_stale": sum(1 for i in (gh.get("issues") or []) if i.get("stale")),
+        },
+    }
+
+
+def main():
+    ensure_dirs()
+    parser = argparse.ArgumentParser(prog="harnessctl")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init")
+    sub.add_parser("state")
+    sub.add_parser("gh-sync")
+    p_us = sub.add_parser("usage-scan")
+    p_us.add_argument("--range", dest="range_name", choices=["7d", "14d", "30d", "90d", "all"])
+    p_us.add_argument("--from", dest="from_date")
+    p_us.add_argument("--to", dest="to_date")
+    p_us.add_argument("--days", type=int)
+
+    p_cli = sub.add_parser("set-cli")
+    p_cli.add_argument("cli", choices=["claude", "opencode", "agy"])
+
+    p_wcli = sub.add_parser("set-worker-cli")
+    p_wcli.add_argument("worker_id")
+    p_wcli.add_argument("cli", choices=["claude", "opencode", "agy"])
+
+    p_sp = sub.add_parser("set-price")
+    p_sp.add_argument("--model", required=True)
+    p_sp.add_argument("--input", type=float, required=True)
+    p_sp.add_argument("--output", type=float, required=True)
+    p_sp.add_argument("--cache-read", type=float, default=0.0)
+    p_sp.add_argument("--cache-write-5m", type=float)
+    p_sp.add_argument("--cache-write-1h", type=float)
+
+    p_ue = sub.add_parser("usage-export")
+    p_ue.add_argument("--format", choices=["csv", "json", "md"], default="md")
+    p_ue.add_argument("--copy", action="store_true")
+
+    p_ev = sub.add_parser("event")
+    p_ev.add_argument("event_type")
+    p_ev.add_argument("payload_json", nargs="?", default="{}")
+
+    p_ia = sub.add_parser("inbox-add")
+    p_ia.add_argument("--id")
+    p_ia.add_argument("--source", default="idea", choices=["idea", "worker", "github-pr", "github-issue"])
+    p_ia.add_argument("--source-ref", default="")
+    p_ia.add_argument("--project", default="")
+    p_ia.add_argument("--worker-id", default="")
+    p_ia.add_argument("--title", required=True)
+    p_ia.add_argument("--context", default="")
+    p_ia.add_argument("--options-json", default="[]")
+
+    p_ir = sub.add_parser("inbox-resolve")
+    p_ir.add_argument("--id", required=True)
+    p_ir.add_argument("--status", default="dispatched", choices=["pending", "dispatched", "resolved"])
+    p_ir.add_argument("--choice")
+    p_ir.add_argument("--note")
+
+    p_id = sub.add_parser("inbox-delete")
+    p_id.add_argument("--id", required=True)
+
+    p_wu = sub.add_parser("worker-upsert")
+    p_wu.add_argument("--id", required=True)
+    p_wu.add_argument("--name")
+    p_wu.add_argument("--project")
+    p_wu.add_argument("--cwd")
+    p_wu.add_argument("--task-id")
+    p_wu.add_argument("--kanban-col", choices=["queued", "in_progress", "blocked", "done"])
+    p_wu.add_argument("--release-state", choices=["none", "unreleased", "open", "merged"])
+    p_wu.add_argument("--summary")
+    p_wu.add_argument("--prompt")
+    p_wu.add_argument("--prompt-from", default="coordinator")
+    p_wu.add_argument("--lineage-event")
+    p_wu.add_argument("--lineage-actor", default="coordinator")
+    p_wu.add_argument("--lineage-ref", default="")
+
+    p_wl = sub.add_parser("worker-log")
+    p_wl.add_argument("--id", required=True)
+    p_wl.add_argument("--actor", default="worker")
+    p_wl.add_argument("--event", default="progress")
+    p_wl.add_argument("--ref", default="")
+    p_wl.add_argument("text")
+
+    p_wus = sub.add_parser("worker-usage")
+    p_wus.add_argument("--id", required=True)
+    p_wus.add_argument("--input", type=int, default=0)
+    p_wus.add_argument("--output", type=int, default=0)
+    p_wus.add_argument("--cache", type=int, default=0)
+    p_wus.add_argument("--cost", type=float)
+    p_wus.add_argument("--source", default="manual")
+
+    args = parser.parse_args()
+
+    if args.cmd == "init":
+        out = {"ok": True, "base": BASE, "config": load_config()}
+    elif args.cmd == "state":
+        out = build_state()
+    elif args.cmd == "gh-sync":
+        out = sync_gh()
+    elif args.cmd == "usage-scan":
+        out = scan_usage(range_name=args.range_name, from_str=args.from_date, to_str=args.to_date, days=args.days)
+    elif args.cmd == "set-cli":
+        cfg = load_config()
+        cfg["default_cli"] = args.cli
+        for r in cfg.get("roster") or []:
+            if isinstance(r, dict):
+                r["cli"] = args.cli
+        atomic_write_json(CONFIG_PATH, cfg)
+        out = {"ok": True, "default_cli": args.cli}
+    elif args.cmd == "set-worker-cli":
+        cfg = load_config()
+        found = False
+        for r in cfg.get("roster") or []:
+            if isinstance(r, dict) and r.get("id") == args.worker_id:
+                r["cli"] = args.cli
+                found = True
+        if not found:
+            raise SystemExit(f"unknown roster worker: {args.worker_id}")
+        atomic_write_json(CONFIG_PATH, cfg)
+        out = {"ok": True, "worker_id": args.worker_id, "cli": args.cli}
+    elif args.cmd == "set-price":
+        cfg = load_config()
+        pricing = cfg.get("pricing") if isinstance(cfg.get("pricing"), dict) else dict(DEFAULT_PRICING)
+        cw5 = args.cache_write_5m if args.cache_write_5m is not None else args.input
+        cw1 = args.cache_write_1h if args.cache_write_1h is not None else cw5
+        pricing[args.model.strip()] = {
+            "input": round(args.input, 6),
+            "output": round(args.output, 6),
+            "cache_read": round(args.cache_read, 6),
+            "cache_write_5m": round(cw5, 6),
+            "cache_write_1h": round(cw1, 6),
+        }
+        cfg["pricing"] = pricing
+        atomic_write_json(CONFIG_PATH, cfg)
+        out = {"ok": True, "model": args.model.strip(), "pricing": pricing[args.model.strip()]}
+    elif args.cmd == "usage-export":
+        usage = read_json(USAGE_CACHE_PATH)
+        if not usage:
+            usage = scan_usage(range_name="14d")
+        content = format_usage_export(usage, args.format)
+        copied = False
+        if args.copy:
+            try:
+                proc = subprocess.run(["wl-copy"], input=content, text=True, timeout=5)
+                copied = proc.returncode == 0
+            except Exception:
+                copied = False
+        exp_dir = os.path.join(BASE, "exports")
+        os.makedirs(exp_dir, exist_ok=True)
+        fname = f"usage-{usage.get('range', 'custom')}-{usage.get('from_date', 'na')}_{usage.get('to_date', 'na')}.{args.format}"
+        out_path = os.path.join(exp_dir, fname)
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        out = {"ok": True, "format": args.format, "path": out_path, "copied": copied, "bytes": len(content.encode("utf-8"))}
+    elif args.cmd == "event":
+        payload = json.loads(args.payload_json)
+        if not isinstance(payload, dict):
+            raise SystemExit("payload_json must be an object")
+        out = append_event(args.event_type, payload)
+    elif args.cmd == "inbox-add":
+        opts = json.loads(args.options_json)
+        if not isinstance(opts, list):
+            raise SystemExit("options_json must be an array")
+        item_id = args.id or f"inb-{uuid.uuid4().hex[:8]}"
+        out = append_event("inbox.upsert", {
+            "id": item_id,
+            "source": args.source,
+            "source_ref": args.source_ref,
+            "project": args.project,
+            "worker_id": args.worker_id,
+            "title": args.title,
+            "context": args.context,
+            "options": opts,
+            "status": "pending",
+        })
+    elif args.cmd == "inbox-resolve":
+        payload = {"id": args.id, "status": args.status}
+        if args.choice is not None:
+            payload["choice"] = args.choice
+        if args.note is not None:
+            payload["note"] = args.note
+        out = append_event("inbox.resolve", payload)
+    elif args.cmd == "inbox-delete":
+        out = append_event("inbox.delete", {"id": args.id})
+    elif args.cmd == "worker-upsert":
+        w = load_worker(args.id)
+        ts = now_iso()
+        if args.name is not None:
+            w["name"] = args.name
+        if args.project is not None:
+            w["project"] = args.project
+        if args.cwd is not None:
+            w["cwd"] = args.cwd
+        if args.task_id is not None:
+            w["task_id"] = args.task_id
+        if args.kanban_col is not None:
+            w["kanban_col"] = args.kanban_col
+        if args.release_state is not None:
+            w["release_state"] = args.release_state
+        if args.summary is not None:
+            w["summary"] = args.summary
+        if args.prompt:
+            w.setdefault("prompts", []).append({"ts": ts, "from": args.prompt_from, "text": args.prompt})
+            w["prompts"] = w["prompts"][-60:]
+        if args.lineage_event:
+            w.setdefault("lineage", []).append({"ts": ts, "actor": args.lineage_actor, "event": args.lineage_event, "ref": args.lineage_ref, "note": args.summary or ""})
+            w["lineage"] = w["lineage"][-100:]
+        w["updated_at"] = ts
+        atomic_write_json(worker_path(args.id), w)
+        append_event("worker.upsert", {"id": args.id, "kanban_col": w["kanban_col"], "event": args.lineage_event or "update"})
+        out = w
+    elif args.cmd == "worker-log":
+        w = load_worker(args.id)
+        ts = now_iso()
+        w.setdefault("lineage", []).append({"ts": ts, "actor": args.actor, "event": args.event, "ref": args.ref, "note": args.text})
+        w["lineage"] = w["lineage"][-100:]
+        w["updated_at"] = ts
+        atomic_write_json(worker_path(args.id), w)
+        out = w
+    elif args.cmd == "worker-usage":
+        w = load_worker(args.id)
+        u = w.setdefault("usage", {"input_tokens": 0, "output_tokens": 0, "cache_tokens": 0, "cost_usd": None, "source": args.source})
+        u["input_tokens"] = int(u.get("input_tokens") or 0) + args.input
+        u["output_tokens"] = int(u.get("output_tokens") or 0) + args.output
+        u["cache_tokens"] = int(u.get("cache_tokens") or 0) + args.cache
+        if args.cost is not None:
+            u["cost_usd"] = round((float(u["cost_usd"]) if u.get("cost_usd") is not None else 0.0) + args.cost, 6)
+        u["source"] = args.source
+        w["updated_at"] = now_iso()
+        atomic_write_json(worker_path(args.id), w)
+        out = w
+    else:
+        raise SystemExit(f"unknown cmd: {args.cmd}")
+
+    print(json.dumps(out, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

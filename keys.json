@@ -1,0 +1,8 @@
+{
+  "layout:harness": {
+    "alt-c": "agent.select:1",
+    "ctrl-shift-i": "harness-board.tab:inbox",
+    "ctrl-shift-g": "harness-board.tab:kanban",
+    "ctrl-shift-r": "layout.toggle:board-panel"
+  }
+}

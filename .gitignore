@@ -1,0 +1,28 @@
+# Herdr runtime & auto-generated files
+mods/*/gpui-kit.d.ts
+layouts/.state/
+*.error
+*.reset-*
+*.old-*
+*.sock
+
+# Local runtime state & caches (never commit)
+state.jsonl
+gh-cache.json
+usage-cache.json
+config.json
+workers/
+exports/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/
