@@ -52,6 +52,7 @@ jobs:
           node --check mods/harness-workers/main.js
           node --check mods/harness-board/main.js
           node --check mods/harness-detail/main.js
+          node --check mods/harness-toast/main.js
 
       - name: Validate install script
         run: |

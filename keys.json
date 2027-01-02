@@ -1,8 +1,15 @@
 {
   "layout:harness": {
     "alt-c": "agent.select:1",
+    "alt-n": "harness-workers.next-waiting",
     "ctrl-shift-i": "harness-board.tab:inbox",
     "ctrl-shift-g": "harness-board.tab:kanban",
+    "ctrl-shift-1": "harness-board.tab:inbox",
+    "ctrl-shift-2": "harness-board.tab:kanban",
+    "ctrl-shift-3": "harness-board.tab:changes",
+    "ctrl-shift-4": "harness-board.tab:pr",
+    "ctrl-shift-5": "harness-board.tab:issues",
+    "ctrl-shift-6": "harness-board.tab:stats",
     "ctrl-shift-r": "layout.toggle:board-panel"
   }
 }

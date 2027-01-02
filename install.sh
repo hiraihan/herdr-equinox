@@ -50,7 +50,7 @@ run_cmd() {
     fi
 }
 
-MODS=(harness-workers harness-board harness-detail)
+MODS=(harness-workers harness-board harness-detail harness-toast)
 TEMPLATES=(
     alice.md axie.md ayla.md claire.md clara.md cleo.md coordinator.md
     eve.md luna.md may.md stella.md vallen.md veronica.md watson.md worker.md
@@ -134,11 +134,27 @@ fi
 
 echo ""
 echo "Optional dependencies:"
-for tool in hc gh xdg-open wl-copy; do
+for tool in hc gh notify-send setsid; do
     if command -v "$tool" >/dev/null 2>&1; then
         echo "  [ok] $tool"
     else
         echo "  [missing] $tool"
+    fi
+done
+for group in "open:xdg-open open" "clipboard:pbcopy wl-copy xclip xsel"; do
+    label="${group%%:*}"
+    candidates="${group#*:}"
+    found=""
+    for tool in $candidates; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            found="$tool"
+            break
+        fi
+    done
+    if [[ -n "$found" ]]; then
+        echo "  [ok] $label ($found)"
+    else
+        echo "  [missing] $label ($candidates)"
     fi
 done
 

@@ -6,6 +6,7 @@
   "titlebar": "none",
   "traffic_lights": [12, 16],
   "theme": "harness",
+  "toast": "harness-toast",
   "font": "JetBrains Mono",
   "font_size": 13.5,
   "font_weight": 400,
@@ -117,14 +118,44 @@
       "background": "chrome",
       "children": [
         {
-          "id": "board",
+          "id": "board-tabs",
           "type": "block",
+          "size": {
+            "px": 42
+          },
           "content": {
             "mod": "harness-board",
             "props": {
-              "tabs": ["inbox", "kanban", "pr", "issues", "stats"]
+              "role": "tabs"
             }
           }
+        },
+        {
+          "id": "board-stack",
+          "type": "stack",
+          "active": "board",
+          "children": [
+            {
+              "id": "board",
+              "type": "block",
+              "content": {
+                "mod": "harness-board",
+                "props": {
+                  "role": "body"
+                }
+              }
+            },
+            {
+              "id": "changes",
+              "type": "block",
+              "content": {
+                "mod": "changes",
+                "props": {
+                  "bare": true
+                }
+              }
+            }
+          ]
         }
       ]
     }

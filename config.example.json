@@ -12,19 +12,101 @@
     "teams",
     "jira"
   ],
+  "daily_budget_usd": null,
+  "recipes": [
+    {
+      "id": "redesign",
+      "name": "Redesign",
+      "steps": [
+        { "worker": "ayla", "task": "Research references and constraints; write a short brief with concrete directions." },
+        { "worker": "veronica", "task": "Implement the design from the brief, responsive and accessible." },
+        { "worker": "may", "task": "Verify in a browser at desktop and mobile widths; report regressions." }
+      ]
+    },
+    {
+      "id": "feature",
+      "name": "New feature",
+      "steps": [
+        { "worker": "alice", "task": "Write the spec: scope, contracts, acceptance checks." },
+        { "worker": "clara", "task": "Implement the backend and logic to the spec." },
+        { "worker": "veronica", "task": "Build the UI against the finished contracts." },
+        { "worker": "may", "task": "Test the acceptance checks and edge cases." }
+      ]
+    },
+    {
+      "id": "bugfix",
+      "name": "Fix bug",
+      "steps": [
+        { "worker": "watson", "task": "Reproduce the bug and find the root cause with evidence." },
+        { "worker": "clara", "task": "Fix the root cause with the smallest correct change." },
+        { "worker": "may", "task": "Add a regression test and verify the fix." }
+      ]
+    },
+    {
+      "id": "release",
+      "name": "Pre-release check",
+      "steps": [
+        { "worker": "claire", "task": "Review the pending diff against the spec and repo standards." },
+        { "worker": "eve", "task": "Audit the diff for auth, secret and dependency risks." },
+        { "worker": "vallen", "task": "Prepare commits and release notes. Do not push, tag or publish without the user's approval." }
+      ]
+    }
+  ],
+  "pricing_meta": {
+    "updated_at": "2027-01-02",
+    "sources": {
+      "anthropic": "Anthropic API pricing (claude-* models; USD per 1M tokens)",
+      "google_ai": "Google AI / Gemini API pricing (gemini-* models; USD per 1M tokens)",
+      "deepseek": "DeepSeek API pricing (peak vs off-peak UTC windows; USD per 1M tokens)",
+      "z_ai_litellm": "Z.ai / LiteLLM pricing catalog (glm-* models; USD per 1M tokens)",
+      "openrouter": "OpenRouter model catalog (minimax-* and routed aliases; USD per 1M tokens)"
+    },
+    "caveats": [
+      "claude-haiku-5-5 uses tiered pricing: prompt context (input + cache_read + cache_write) <= 100K tokens at $0.10/$0.50/$0.01 vs > 100K at $0.50/$2.50/$0.05 per 1M tokens (proportional 5m/1h cache write rates).",
+      "deepseek-v4.1-flash and deepseek-v4-flash use peak pricing Mon-Fri 01:00-04:00 and 06:00-10:00 UTC ($0.30/$1.20/$0.006) and off-peak pricing outside those windows ($0.15/$0.60/$0.003); records without timestamps fall back to peak/standard rates.",
+      "cache_write rates fall back conservatively to cache_write_5m or input rate when ephemeral TTL breakdowns are absent.",
+      "Estimates are API-equivalent USD values; subscription plans and custom provider aliases may differ."
+    ]
+  },
   "pricing": {
     "claude-opus-5-6": { "input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0, "cache_write_1h": 8.0 },
     "claude-opus-5-5": { "input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0, "cache_write_1h": 8.0 },
     "claude-sonnet-5-6": { "input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write_5m": 2.5, "cache_write_1h": 4.0 },
     "claude-sonnet-5-5": { "input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write_5m": 2.5, "cache_write_1h": 4.0 },
-    "claude-haiku-5-5": { "input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.20 },
+    "claude-haiku-5-5": {
+      "input": 0.10,
+      "output": 0.50,
+      "cache_read": 0.01,
+      "cache_write_5m": 0.125,
+      "cache_write_1h": 0.20,
+      "tiers": [
+        { "max_prompt_tokens": 100000, "input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.20 },
+        { "max_prompt_tokens": null, "input": 0.50, "output": 2.50, "cache_read": 0.05, "cache_write_5m": 0.625, "cache_write_1h": 1.00 }
+      ]
+    },
     "gemini-4-carbon": { "input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0, "cache_write_1h": 5.0 },
     "gemini-4-neon": { "input": 3.0, "output": 15.0, "cache_read": 0.15, "cache_write_5m": 3.75, "cache_write_1h": 3.75 },
     "gemini-4-hydrogen": { "input": 1.50, "output": 7.50, "cache_read": 0.075, "cache_write_5m": 1.875, "cache_write_1h": 1.875 },
     "gemini-helium": { "input": 1.50, "output": 7.50, "cache_read": 0.075, "cache_write_5m": 1.875, "cache_write_1h": 1.875 },
     "deepseek-v4.1-flash-free": { "input": 0.0, "output": 0.0, "cache_read": 0.0, "cache_write_5m": 0.0, "cache_write_1h": 0.0 },
-    "deepseek-v4.1-flash": { "input": 0.30, "output": 1.20, "cache_read": 0.006, "cache_write_5m": 0.30, "cache_write_1h": 0.30 },
-    "deepseek-v4-flash": { "input": 0.30, "output": 1.20, "cache_read": 0.006, "cache_write_5m": 0.30, "cache_write_1h": 0.30 },
+    "deepseek-v4.1-flash": {
+      "input": 0.30,
+      "output": 1.20,
+      "cache_read": 0.006,
+      "cache_write_5m": 0.30,
+      "cache_write_1h": 0.30,
+      "peak_windows_utc": { "days": [0, 1, 2, 3, 4], "ranges": [["01:00", "04:00"], ["06:00", "10:00"]] },
+      "off_peak": { "input": 0.15, "output": 0.60, "cache_read": 0.003, "cache_write_5m": 0.15, "cache_write_1h": 0.15 }
+    },
+    "deepseek-v4-flash": {
+      "input": 0.30,
+      "output": 1.20,
+      "cache_read": 0.006,
+      "cache_write_5m": 0.30,
+      "cache_write_1h": 0.30,
+      "peak_windows_utc": { "days": [0, 1, 2, 3, 4], "ranges": [["01:00", "04:00"], ["06:00", "10:00"]] },
+      "off_peak": { "input": 0.15, "output": 0.60, "cache_read": 0.003, "cache_write_5m": 0.15, "cache_write_1h": 0.15 }
+    },
     "glm-5.3-flash": { "input": 0.15, "output": 0.50, "cache_read": 0.03, "cache_write_5m": 0.15, "cache_write_1h": 0.15 },
     "minimax-m3.1-flash": { "input": 0.15, "output": 0.60, "cache_read": 0.015, "cache_write_5m": 0.15, "cache_write_1h": 0.15 }
   },

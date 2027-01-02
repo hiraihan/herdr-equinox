@@ -1,19 +1,25 @@
-// Harness Workers mod: renders the left Dispatch Rail (Stella + Global Specialist Roster
-// Luna, Veronica, Clara, May, Axie + any extra ad-hoc workers, zero close buttons)
-// and the compact center header bar (window drag + active identity + Linux window controls).
+// Harness Workers mod: the left rail (coordinator, live workers and agents first; offline roster
+// and plain terminals folded) and the center header bar (active identity, today's cost, board badge).
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
   exec, hc, home, run, spaces, agents, terminals, focused, layout, window as appWindow,
-  theme, settings, shared, setShared, setAgentOrder, openOverlay, nextCommand, checking,
+  theme, settings, shared, setShared, setAgentOrder, openOverlay, nextCommand, notify, panes, checking,
   props as blockProps, watchFolder, readTextFile,
 } from "herdr";
 
 const CTL = () => `${home()}/.local/share/herdr-harness/bin/harnessctl`;
 const STORE = () => `${home()}/.local/share/herdr-harness`;
 const REFRESH_KEY = "harness.refresh.v1";
+const SUMMARY_KEY = "harness.summary.v1"; // written by the sidebar, read by the header and the board tabs
+const UI_TAB_KEY = "harness.ui.tab.v1";
+const UI_FOLD_KEY = "harness.ui.fold.v1"; // { offline, terminals }: true = open
 const STATUS_RANK = { blocked: 0, error: 0, working: 1, done: 2, idle: 3 };
 const stripFrontmatter = (txt) => String(txt ?? "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "").trim();
+// `hc run --json` prints one object; its address is the terminal's id.
+const launchedAddress = (r) => {
+  try { return JSON.parse(r.stdout).address || null; } catch { return null; }
+};
 async function buildLaunchArgs(cli, templateName, task) {
   let body = "";
   if (templateName) {
@@ -51,6 +57,20 @@ const prettyCwd = (p) => {
   const h = home();
   return p === h ? "~" : baseName(p);
 };
+const fmtUsd = (v) => `$${Number(v).toFixed(2)}`;
+const fmtSince = (ms) => {
+  if (!ms) return "";
+  const m = Math.floor((Date.now() - ms) / 60000);
+  if (m < 1) return "now";
+  if (m < 60) return `${m}m`;
+  return m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
+};
+// What the agent is on, from its terminal title; "" when that is a path or only repeats the program or folder.
+const taskTitle = (item) => {
+  const title = String(item.title ?? "").replace(/^[^\p{L}\p{N}~/.]+/u, "").trim();
+  const generic = [item.program?.name, item.app, item.name, item.address, item.cwd, baseName(item.cwd), prettyCwd(item.cwd)];
+  return /^[~/]/.test(title) || generic.some((g) => g && String(g).toLowerCase() === title.toLowerCase()) ? "" : title;
+};
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -59,6 +79,17 @@ function findNode(node, id) {
     if (f) return f;
   }
   return null;
+}
+
+const reportsStatus = (t) => Boolean(t.status && t.status !== "none");
+// "done" turns into "idle" once seen; the time it finished stays.
+const settled = (status) => (status === "done" ? "idle" : status);
+
+// The agent or terminal on screen: a covered agent view still reports its agent.
+function shownAddress() {
+  const f = focused();
+  const tabView = findNode(layout(), "center-view")?.active === "tab-view";
+  return (tabView ? f?.terminal : f?.agent ?? f?.terminal) ?? null;
 }
 
 function isCoordinator(item) {
@@ -78,17 +109,22 @@ function classifyTerminals(allAgents, allTerms, roster) {
       ?? (t.name === "stella" || t.name === "coordinator" || t.template === "stella" || t.template === "coordinator" ? "coordinator"
         : (workerId || t.template === "worker" ? "worker" : null));
     const rSpec = workerId ? roster.find((r) => r.id === workerId) : null;
+    const reports = reportsStatus(t);
+    const known = shared(SUMMARY_KEY)?.since?.[t.address];
     const merged = {
       ...(prev ?? {}),
       address: t.address,
       name: t.name ?? prev?.name ?? t.address,
       template: t.template ?? null,
-      status: prev?.status ?? (t.status && t.status !== "none" ? t.status : "idle"),
+      status: prev?.status ?? (reports ? t.status : "idle"),
       cwd: t.foreground?.cwd ?? t.cwd ?? prev?.cwd ?? "",
       labels,
       program: prev?.program ?? t.program ?? null,
       app: prev?.app ?? t.app ?? null,
-      isAgent: Boolean(prev),
+      title: prev?.title || t.title || "",
+      msg: t.report?.msg || null,
+      since: prev?.since ?? (known && settled(known.status) === settled(t.status) ? known.ms : null),
+      isAgent: Boolean(prev) || reports, // agents() leaves out agents without a pane
       role,
       workerId,
       specialty: labels["harness.specialty"] ?? rSpec?.specialty ?? null,
@@ -101,13 +137,18 @@ function classifyTerminals(allAgents, allTerms, roster) {
   const coordinator = all.find(isCoordinator) ?? null;
   const sortFn = (a, b) => ((STATUS_RANK[a.status] ?? 4) - (STATUS_RANK[b.status] ?? 4)) || String(a.project || a.name).localeCompare(String(b.project || b.name));
   const liveWorkers = all.filter((x) => x.role === "worker" && x.address !== coordinator?.address);
-  const rosterLive = new Map();
-  for (const w of liveWorkers) {
-    if (w.workerId && rosterIds.has(w.workerId) && !rosterLive.has(w.workerId)) rosterLive.set(w.workerId, w);
+  const rosterLive = new Map(); // in roster order
+  for (const r of roster) {
+    const w = liveWorkers.find((x) => x.workerId === r.id);
+    if (w) rosterLive.set(r.id, w);
   }
   const extraWorkers = liveWorkers.filter((w) => !w.workerId || rosterLive.get(w.workerId)?.address !== w.address).sort(sortFn);
   const others = all.filter((x) => x.isAgent && x.address !== coordinator?.address && x.role !== "worker").sort(sortFn);
-  return { coordinator, rosterLive, liveWorkers, extraWorkers, others };
+  // Terminals without an agent: named or busy ones before idle shells.
+  const plain = (x) => (x.program?.shell !== false && x.name === x.address ? 1 : 0);
+  const shells = all.filter((x) => !x.isAgent && !x.role && x.address !== coordinator?.address)
+    .sort((a, b) => plain(a) - plain(b) || String(a.cwd).localeCompare(String(b.cwd)));
+  return { coordinator, rosterLive, liveWorkers, extraWorkers, others, shells };
 }
 
 function statusDot(t, status, size = 7, hollow = false) {
@@ -165,14 +206,21 @@ export default class HarnessWorkers extends View {
     this.maxWorkers = Number(blockProps()?.maxWorkers ?? 20);
     this.store = null;
     this.starting = new Set();
+    this.confirmStartAll = false;
+    this.scanning = false;
     this.refreshKey = 0;
     this.handle = cx.focus_handle();
     if (checking()) return;
     if (this.role === "sidebar") {
       this.loadStore(cx);
+      this.scanUsage(cx);
       cx.timer.every(15000, (cx) => {
         if (appWindow()?.visible === false) return;
         this.loadStore(cx);
+      });
+      cx.timer.every(120000, (cx) => {
+        if (appWindow()?.visible === false) return;
+        this.scanUsage(cx);
       });
       this.watch = null;
       cx.spawn(async (cx) => {
@@ -192,6 +240,7 @@ export default class HarnessWorkers extends View {
       for (;;) {
         const cmd = await nextCommand();
         if (cmd === "focus") this.handle.focus();
+        else if (cmd === "next-waiting" && this.role === "sidebar") this.focusNextWaiting();
         cx.notify();
       }
     });
@@ -214,6 +263,7 @@ export default class HarnessWorkers extends View {
         const r = await exec(CTL(), ["state"], { timeout: 10000 });
         if (r.code === 0 && r.stdout) {
           this.store = JSON.parse(r.stdout);
+          this.publishSummary(await this.statusTimes());
           cx.notify();
         }
       } catch {
@@ -227,86 +277,132 @@ export default class HarnessWorkers extends View {
     return Array.isArray(r) && r.length ? r : DEFAULT_ROSTER;
   }
 
-  startRosterWorker(spec, cx, focusAfter = true) {
-    if (this.starting.has(spec.id)) return;
-    this.starting.add(spec.id);
-    cx.notify();
-    const coordName = this.store?.config?.coordinator_name || "Stella";
-    const sp = spaces().find((s) => s.active);
-    const f = focused();
-    const cwd = f?.cwd || sp?.folder || home();
-    cx.spawn(async (cx) => {
+  // When agents without a pane last changed state: agents() leaves them out, and the
+  // status_ms in terminals() doesn't follow live changes, so ask the core.
+  async statusTimes() {
+    const inPane = new Set(agents().map((a) => a.address));
+    const rest = terminals().filter((x) => x.state === "live" && reportsStatus(x) && !inPane.has(x.address));
+    const since = {};
+    await Promise.all(rest.map(async ({ address }) => {
+      const r = await hc(["get", address, "--json"]);
+      if (r.code !== 0) return; // It ended meanwhile.
+      const { status, status_ms } = JSON.parse(r.stdout);
+      if (status?.state && status_ms) since[address] = { status: status.state, ms: status_ms };
+    }));
+    return Object.fromEntries(Object.entries(since).sort());
+  }
+
+  publishSummary(since) {
+    const { summary, today, config } = this.store;
+    const next = {
+      pending: summary?.inbox_pending ?? 0,
+      prs: summary?.prs_open ?? 0,
+      issues: summary?.issues_open ?? 0,
+      cost: today?.cost_usd ?? null,
+      budget: config?.daily_budget_usd ?? null,
+      since,
+    };
+    // Setting a shared value redraws every mod, so only when it changed.
+    if (JSON.stringify(shared(SUMMARY_KEY)) !== JSON.stringify(next)) setShared(SUMMARY_KEY, next);
+  }
+
+  // Today's cost and each worker's own usage; the store watch picks up what it writes.
+  scanUsage(cx) {
+    if (this.scanning) return;
+    this.scanning = true;
+    cx.spawn(async () => {
       try {
-        const cli = spec.cli || this.store?.config?.default_cli || "agy";
-        const task = `Stand by as ${spec.name} (${spec.specialty}) for Harness coordinator ${coordName}. Adopt this role strictly, confirm readiness in one line, and wait for tasks.`;
-        const launch = await buildLaunchArgs(cli, spec.template || spec.id, task);
-        const r = await hc([
-          "run", "--bg", "--keep", "--name", spec.id, "--cwd", cwd,
-          "--label", "harness.role=worker",
-          "--label", `harness.worker_id=${spec.id}`,
-          "--label", `harness.specialty=${spec.specialty}`,
-          "--label", `harness.project=${spec.specialty}`,
-          ...launch,
-        ]);
-        if (r.code === 0) {
-          const addr = r.stdout.trim().split(/\s+/).pop();
-          if (addr) {
-            await exec(CTL(), [
-              "worker-upsert", "--id", addr, "--name", spec.name,
-              "--project", spec.specialty, "--cwd", cwd, "--kanban-col", "queued",
-              "--summary", spec.summary || spec.specialty,
-              "--lineage-event", "start_global_worker", "--lineage-actor", "user",
-            ]);
-            this.bumpRefresh();
-            if (focusAfter) {
-              run("layout.select", { stack: "center-view", child: "agent-view" });
-              run("agent.focus", { terminal: addr });
-            }
-          }
-        }
+        await exec(CTL(), ["usage-live"], { timeout: 60000 });
+      } catch {
+        // Keep the last numbers; the next tick retries.
       } finally {
-        this.starting.delete(spec.id);
-        cx.notify();
+        this.scanning = false;
       }
     });
   }
 
-  startAllRoster(offlineSpecs, cx) {
-    const todo = offlineSpecs.filter((s) => !this.starting.has(s.id));
+  focusAgent(addr) {
+    run("layout.select", { stack: "center-view", child: "agent-view" });
+    run("agent.focus", { terminal: addr });
+  }
+
+  openTerminal(item) {
+    if (!panes().some((p) => p.terminal === item.address)) {
+      run("terminal.peek", { terminal: item.address });
+      return;
+    }
+    run("layout.select", { stack: "center-view", child: "tab-view" });
+    run("pane.focus", { terminal: item.address });
+  }
+
+  openBoard(tab) {
+    setShared(UI_TAB_KEY, tab);
+    run("layout.show", { id: "board-panel" });
+    run("layout.select", { stack: "board-stack", child: tab === "changes" ? "changes" : "board" });
+  }
+
+  // Agents that need a reply first, else ones that finished unseen; again goes to the next one.
+  focusNextWaiting() {
+    const { coordinator, rosterLive, extraWorkers, others } = classifyTerminals(agents(), terminals(), this.getRoster());
+    const all = [coordinator, ...rosterLive.values(), ...extraWorkers, ...others].filter(Boolean);
+    const blocked = all.filter((x) => x.status === "blocked" || x.status === "error");
+    const waiting = blocked.length ? blocked : all.filter((x) => x.status === "done");
+    if (!waiting.length) {
+      notify({ title: "No agent is waiting for you", level: "info", timeout: 2000 });
+      return;
+    }
+    const shown = shownAddress();
+    const at = waiting.findIndex((x) => x.address === shown);
+    this.focusAgent(waiting[(at + 1) % waiting.length].address);
+  }
+
+  toggleFold(key) {
+    const fold = shared(UI_FOLD_KEY) ?? {};
+    setShared(UI_FOLD_KEY, { ...fold, [key]: !fold[key] });
+  }
+
+  async launchRosterWorker(spec, cwd) {
+    const coordName = this.store?.config?.coordinator_name || "Stella";
+    const cli = spec.cli || this.store?.config?.default_cli || "agy";
+    const task = `Stand by as ${spec.name} (${spec.specialty}) for Harness coordinator ${coordName}. Adopt this role strictly, confirm readiness in one line, and wait for tasks.`;
+    const launch = await buildLaunchArgs(cli, spec.template || spec.id, task);
+    const r = await hc([
+      "run", "--json", "--bg", "--keep", "--name", spec.id, "--cwd", cwd,
+      "--label", "harness.role=worker",
+      "--label", `harness.worker_id=${spec.id}`,
+      "--label", `harness.specialty=${spec.specialty}`,
+      "--label", `harness.project=${spec.specialty}`,
+      ...launch,
+    ]);
+    const addr = r.code === 0 ? launchedAddress(r) : null;
+    if (!addr) {
+      notify({ title: `Could not start ${spec.name}`, body: r.stderr.trim(), level: "error" });
+      return null;
+    }
+    await exec(CTL(), [
+      "worker-upsert", "--id", addr, "--name", spec.name,
+      "--project", spec.specialty, "--cwd", cwd, "--kanban-col", "queued",
+      "--summary", spec.summary || spec.specialty,
+      "--lineage-event", "start_global_worker", "--lineage-actor", "user",
+    ]);
+    this.bumpRefresh();
+    return addr;
+  }
+
+  // Starts them one after another; a single one is shown once it runs.
+  startRoster(specs, cx) {
+    const todo = specs.filter((s) => !this.starting.has(s.id));
     if (!todo.length) return;
     for (const s of todo) this.starting.add(s.id);
+    this.confirmStartAll = false;
     cx.notify();
-    const coordName = this.store?.config?.coordinator_name || "Stella";
-    const sp = spaces().find((s) => s.active);
-    const f = focused();
-    const cwd = f?.cwd || sp?.folder || home();
+    const cwd = focused()?.cwd || spaces().find((s) => s.active)?.folder || home();
     cx.spawn(async (cx) => {
       try {
         for (const spec of todo) {
-          const cli = spec.cli || this.store?.config?.default_cli || "agy";
-          const task = `Stand by as ${spec.name} (${spec.specialty}) for Harness coordinator ${coordName}. Adopt this role strictly, confirm readiness in one line, and wait for tasks.`;
-          const launch = await buildLaunchArgs(cli, spec.template || spec.id, task);
-          const r = await hc([
-            "run", "--bg", "--keep", "--name", spec.id, "--cwd", cwd,
-            "--label", "harness.role=worker",
-            "--label", `harness.worker_id=${spec.id}`,
-            "--label", `harness.specialty=${spec.specialty}`,
-            "--label", `harness.project=${spec.specialty}`,
-            ...launch,
-          ]);
-          if (r.code === 0) {
-            const addr = r.stdout.trim().split(/\s+/).pop();
-            if (addr) {
-              await exec(CTL(), [
-                "worker-upsert", "--id", addr, "--name", spec.name,
-                "--project", spec.specialty, "--cwd", cwd, "--kanban-col", "queued",
-                "--summary", spec.summary || spec.specialty,
-                "--lineage-event", "start_global_worker", "--lineage-actor", "user",
-              ]);
-            }
-          }
+          const addr = await this.launchRosterWorker(spec, cwd);
+          if (addr && todo.length === 1) this.focusAgent(addr);
           this.starting.delete(spec.id);
-          this.bumpRefresh();
           cx.notify();
         }
       } finally {
@@ -371,6 +467,21 @@ export default class HarnessWorkers extends View {
     });
   }
 
+  openRecipes() {
+    openOverlay({
+      mod: "harness-detail",
+      kind: "dialog",
+      frame: "none",
+      width: 560,
+      height: 560,
+      props: {
+        role: "recipe",
+        folder: focused()?.cwd || spaces().find((s) => s.active)?.folder || home(),
+        cli: this.store?.config?.default_cli || "agy",
+      },
+    });
+  }
+
   openNewMenu() {
     openOverlay({
       mod: "harness-detail",
@@ -406,11 +517,15 @@ export default class HarnessWorkers extends View {
 
   renderHeader(t) {
     const roster = this.getRoster();
-    const { coordinator, liveWorkers, others } = classifyTerminals(agents(), terminals(), roster);
-    const f = focused();
-    const activeAddr = f?.agent ?? f?.terminal ?? null;
-    const current = [coordinator, ...liveWorkers, ...others].filter(Boolean).find((x) => x.address === activeAddr)
-      ?? coordinator ?? liveWorkers[0] ?? others[0] ?? null;
+    const { coordinator, liveWorkers, others, shells } = classifyTerminals(agents(), terminals(), roster);
+    const activeAddr = shownAddress();
+    const live = [coordinator, ...liveWorkers, ...others].filter(Boolean);
+    const current = [...live, ...shells].find((x) => x.address === activeAddr) ?? live[0] ?? null;
+    const isShell = shells.includes(current);
+    const needReply = live.filter((x) => x.status === "blocked" || x.status === "error").length;
+    const summary = shared(SUMMARY_KEY) ?? {};
+    const badge = needReply + (summary.pending ?? 0);
+    const spent = summary.budget && summary.cost != null ? summary.cost / summary.budget : 0;
     const root = layout();
     const boardNode = findNode(root, "board-panel");
     const boardOpen = Boolean(boardNode && !boardNode.hidden);
@@ -427,7 +542,14 @@ export default class HarnessWorkers extends View {
         .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_mouse_down("left", stop).on_click(onClick)
         .when(Boolean(opts.icon), (el) => el.child(svg(opts.icon).size(13).flex_none().text_color(opts.active ? t.foreground : t.muted)))
-        .when(Boolean(label), (el) => el.child(label));
+        .when(Boolean(label), (el) => el.child(label))
+        .when(Boolean(opts.badge), (el) =>
+          el.child(
+            h_flex().h(16).min_w(16).px(4).flex_none().items_center().justify_center().rounded_full()
+              .bg(opts.badgeColor).font_family(mono()).text_size(10.5).font_semibold().text_color(t.background)
+              .child(String(opts.badge))
+          )
+        );
 
     const winBtn = (id, iconChild, onClick, danger = false) =>
       div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6)
@@ -438,15 +560,28 @@ export default class HarnessWorkers extends View {
       .child(
         h_flex().flex_1().min_w(0).gap(8).items_center()
           .when(Boolean(current), (el) =>
-            el.child(statusDot(t, current.status, 7))
-              .child(div().flex_none().text_size(13.5).font_semibold().text_color(t.foreground).child(isCoordinator(current) ? coordName : (current.project || current.name)))
+            el.child(statusDot(t, current.status, 7, isShell))
+              .child(div().min_w(0).truncate().text_size(13.5).font_semibold().text_color(t.foreground).child(isCoordinator(current) ? coordName : this.label(current)))
               .child(div().flex_none().font_family(mono()).text_size(11).text_color(t.dim).child(current.address))
-              .child(div().min_w(0).truncate().text_size(12).text_color(t.muted).child(current.cwd ? prettyCwd(current.cwd) : ""))
-              .child(div().flex_none().text_size(11).text_color(statusColor(t, current.status)).child(fmtStatus(current.status)))
+              .child(div().flex_none().text_size(12).text_color(t.muted).child(current.cwd ? prettyCwd(current.cwd) : ""))
+              .when(!isShell, (x) =>
+                x.child(div().flex_none().text_size(11).text_color(statusColor(t, current.status)).child([fmtStatus(current.status), fmtSince(current.since)].filter(Boolean).join(" · ")))
+              )
           )
           .when(!current, (el) => el.child(div().text_size(13).text_color(t.muted).child("No active agent terminal")))
       )
-      .when(Boolean(current), (el) =>
+      .when(summary.cost != null, (el) =>
+        el.child(
+          h_flex().id("hdr-cost").h(26).px(7).flex_none().items_center().rounded(6)
+            .font_family(mono()).text_size(11.5)
+            .text_color(spent >= 1 ? t.blocked : (spent >= 0.8 ? t.working : t.muted))
+            .tooltip(summary.budget ? `Today's API-equivalent cost, ${Math.round(spent * 100)}% of your daily budget` : "Today's API-equivalent cost. Set a daily budget in Stats.")
+            .cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_mouse_down("left", stop).on_click(() => this.openBoard("stats"))
+            .child(summary.budget ? `${fmtUsd(summary.cost)} / ${fmtUsd(summary.budget)}` : `${fmtUsd(summary.cost)} today`)
+        )
+      )
+      .when(Boolean(current) && !isShell, (el) =>
         el.child(headerBtn("hdr-detail", "Detail", () => this.openDetail(current, null)))
       )
       .child(
@@ -472,7 +607,7 @@ export default class HarnessWorkers extends View {
           "hdr-board",
           "Board",
           () => run("layout.toggle", { id: "board-panel" }),
-          { active: boardOpen, icon: "mods/workspace-chrome/panel-right.svg" }
+          { active: boardOpen, icon: "mods/workspace-chrome/panel-right.svg", badge, badgeColor: needReply ? t.blocked : t.accent }
         )
       )
       .when(Boolean(w?.buttons), (el) =>
@@ -483,6 +618,15 @@ export default class HarnessWorkers extends View {
       );
   }
 
+  // Workers go by name; other agents by what they're working on; terminals by name, program or folder.
+  label(item) {
+    if (item.role === "worker") return item.project || item.name;
+    if (item.isAgent && taskTitle(item)) return taskTitle(item);
+    if (item.name !== item.address) return item.name;
+    if (item.isAgent) return item.program?.name || item.address;
+    return item.program?.shell === false ? item.program.name : prettyCwd(item.cwd) || item.address;
+  }
+
   renderSidebar(t, cx) {
     const reqRefresh = Number(shared(REFRESH_KEY) ?? 0);
     if (reqRefresh !== this.refreshKey) {
@@ -491,22 +635,19 @@ export default class HarnessWorkers extends View {
     }
 
     const roster = this.getRoster();
-    const { coordinator, rosterLive, liveWorkers, extraWorkers, others } = classifyTerminals(agents(), terminals(), roster);
-    const ordered = [coordinator, ...roster.map((r) => rosterLive.get(r.id)).filter(Boolean), ...extraWorkers, ...others].filter(Boolean);
+    const { coordinator, rosterLive, liveWorkers, extraWorkers, others, shells } = classifyTerminals(agents(), terminals(), roster);
+    const fold = shared(UI_FOLD_KEY) ?? {};
+    const ordered = [coordinator, ...rosterLive.values(), ...extraWorkers, ...others].filter(Boolean);
     setAgentOrder(ordered.map((x) => x.address));
 
-    const f = focused();
-    const activeAddr = f?.agent ?? f?.terminal ?? null;
+    const activeAddr = shownAddress();
     const workerMeta = new Map((this.store?.workers ?? []).map((w) => [w.id, w]));
     const maxW = this.store?.config?.max_workers ?? this.maxWorkers;
     const coordName = this.store?.config?.coordinator_name || "Stella";
     const blockedCount = liveWorkers.filter((x) => x.status === "blocked" || x.status === "error").length;
     const offlineRoster = roster.filter((r) => !rosterLive.has(r.id));
-
-    const focusAddr = (addr) => {
-      run("layout.select", { stack: "center-view", child: "agent-view" });
-      run("agent.focus", { terminal: addr });
-    };
+    const startable = offlineRoster.filter((r) => !this.starting.has(r.id)).slice(0, Math.max(0, maxW - liveWorkers.length));
+    const busyShells = shells.filter((x) => x.program?.shell === false).length;
 
     const railPrefix = (isLast) =>
       h_flex().w(24).h_full().flex_none().items_center().pl(14)
@@ -519,7 +660,12 @@ export default class HarnessWorkers extends View {
 
     const liveRow = (item, meta, isWorker, isLast, tagText = null) => {
       const selected = activeAddr === item.address;
-      const summary = item.status === "blocked" ? "needs reply" : (tagText || meta?.summary || (item.cwd ? prettyCwd(item.cwd) : item.address));
+      const msg = item.status === "idle" ? null : item.msg;
+      const summary = item.status === "blocked" || item.status === "error"
+        ? [fmtStatus(item.status), item.msg].filter(Boolean).join(" · ")
+        : (isWorker
+          ? (msg || taskTitle(item) || tagText || meta?.summary || prettyCwd(item.cwd))
+          : [prettyCwd(item.cwd), msg].filter(Boolean).join(" · ")) || item.address;
       const col = statusColor(t, item.status);
       const statusMark = item.status === "working"
         ? svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)
@@ -528,7 +674,7 @@ export default class HarnessWorkers extends View {
         .bg(selected ? t.selected : t.chrome)
         .hover((s) => s.bg(selected ? t.selected : t.hover))
         .on_mouse_down("left", stop)
-        .on_click(() => focusAddr(item.address))
+        .on_click(() => this.focusAgent(item.address))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDetail(item, meta); })
         .when(isWorker, (el) => el.child(railPrefix(isLast)))
         .when(!isWorker, (el) => el.child(div().w(14).flex_none()))
@@ -543,14 +689,43 @@ export default class HarnessWorkers extends View {
               v_flex().flex_1().min_w(0).gap(1)
                 .child(
                   h_flex().gap(6).items_center()
-                    .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(selected ? t.foreground : (item.status === "idle" ? t.muted : t.foreground)).child(item.project || item.name))
+                    .child(div().flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(selected ? t.foreground : (item.status === "idle" ? t.muted : t.foreground)).child(this.label(item)))
                     .child(div().flex_none().font_family(mono()).text_size(11).text_color(t.dim).child(item.address))
                     .when(!isWorker, (el) => el.child(div().w(11).flex_none().flex().items_center().justify_center().child(statusMark)))
                 )
-                .child(div().truncate().text_size(11.5).text_color(item.status === "blocked" ? col : t.dim).child(summary))
+                .child(
+                  h_flex().gap(6).items_center()
+                    .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(item.status === "blocked" ? col : t.dim).child(summary))
+                    .child(div().flex_none().font_family(mono()).text_size(10.5).text_color(t.dim).child(fmtSince(item.since)))
+                )
             )
         );
     };
+
+    const shellRow = (item) => {
+      const selected = activeAddr === item.address;
+      const busy = item.program?.shell === false;
+      const folder = prettyCwd(item.cwd);
+      return h_flex().id(`sh-${item.address}`).h(28).px(14).gap(8).items_center().cursor_pointer()
+        .bg(selected ? t.selected : t.chrome).hover((s) => s.bg(selected ? t.selected : t.hover))
+        .on_mouse_down("left", stop).on_click(() => this.openTerminal(item))
+        .child(div().w(18).flex_none().flex().items_center().justify_center().child(statusDot(t, busy ? "working" : "idle", 6, !busy)))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(selected ? t.foreground : t.muted).child(this.label(item)))
+        .when(this.label(item) !== folder, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(folder)))
+        .child(div().flex_none().font_family(mono()).text_size(11).text_color(t.dim).child(item.address));
+    };
+
+    const foldHead = (key, label) =>
+      h_flex().id(`fold-${key}`).h(24).flex_1().min_w(0).gap(5).items_center().rounded(4).cursor_pointer()
+        .text_size(11.5).text_color(t.dim).hover((s) => s.text_color(t.foreground))
+        .on_mouse_down("left", stop).on_click(() => this.toggleFold(key))
+        .child(svg(fold[key] ? "mods/workspace-chrome/chevron-down.svg" : "mods/workspace-chrome/chevron-right.svg").size(11).flex_none().text_color(t.dim))
+        .child(label);
+
+    const textBtn = (id, label, color, onClick) =>
+      h_flex().id(id).h(22).px(6).flex_none().items_center().rounded(4)
+        .text_size(11).text_color(color).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_mouse_down("left", stop).on_click(onClick).child(label);
 
     const offlineRow = (spec, isLast) => {
       const busy = this.starting.has(spec.id);
@@ -579,7 +754,7 @@ export default class HarnessWorkers extends View {
                   .text_size(11).text_color(t.muted).cursor_pointer()
                   .hover((s) => s.bg(t.raised).text_color(t.foreground))
                   .on_mouse_down("left", stop)
-                  .on_click((_e, cx) => this.startRosterWorker(spec, cx, true))
+                  .on_click((_e, cx) => this.startRoster([spec], cx))
                   .child("Start")
               )
             )
@@ -623,7 +798,7 @@ export default class HarnessWorkers extends View {
                 .bg(activeAddr === coordinator.address ? t.selected : t.surface)
                 .cursor_pointer().hover((s) => s.bg(t.hover))
                 .on_mouse_down("left", stop)
-                .on_click(() => focusAddr(coordinator.address))
+                .on_click(() => this.focusAgent(coordinator.address))
                 .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDetail(coordinator, workerMeta.get(coordinator.address)); })
                 .child(
                   coordinator.status === "working"
@@ -633,7 +808,7 @@ export default class HarnessWorkers extends View {
                 .child(
                   v_flex().flex_1().min_w(0).gap(1)
                     .child(div().truncate().text_size(13.5).font_semibold().text_color(t.foreground).child(coordName))
-                    .child(div().truncate().text_size(11.5).text_color(statusColor(t, coordinator.status)).child(fmtStatus(coordinator.status)))
+                    .child(div().truncate().text_size(11.5).text_color(statusColor(t, coordinator.status)).child([fmtStatus(coordinator.status), fmtSince(coordinator.since), coordinator.status === "idle" ? null : coordinator.msg].filter(Boolean).join(" · ")))
                 )
                 .child(
                   div().id("coord-det").px(6).py(2).rounded(4).text_size(11).text_color(t.muted)
@@ -662,17 +837,8 @@ export default class HarnessWorkers extends View {
             v_flex().pb(12)
               .child(
                 h_flex().px(14).pt(10).pb(4).gap(6).items_center()
-                  .child(div().flex_1().text_size(11.5).text_color(blockedCount ? t.blocked : t.dim).child(blockedCount ? `Workers · ${blockedCount} waiting` : "Global workers"))
-                  .when(offlineRoster.length > 0 && liveWorkers.length < maxW, (el) =>
-                    el.child(
-                      h_flex().id("start-all-roster").h(22).px(6).items_center().rounded(4)
-                        .text_size(11).text_color(t.accent).cursor_pointer()
-                        .hover((s) => s.bg(t.hover))
-                        .on_mouse_down("left", stop)
-                        .on_click((_e, cx) => this.startAllRoster(offlineRoster, cx))
-                        .child("Start all")
-                    )
-                  )
+                  .child(div().flex_1().text_size(11.5).text_color(blockedCount ? t.blocked : t.dim).child(blockedCount ? `Workers · ${blockedCount} waiting` : "Workers"))
+                  .child(textBtn("open-recipes", "Recipes", t.accent, () => this.openRecipes()))
                   .child(
                     h_flex().id("spawn-worker").h(22).px(5).gap(2).items_center().rounded(4)
                       .text_size(11).text_color(liveWorkers.length >= maxW ? t.dim : t.muted)
@@ -684,19 +850,45 @@ export default class HarnessWorkers extends View {
                       .child("New")
                   )
               )
-              .children(roster.map((spec, i) => {
-                const live = rosterLive.get(spec.id);
-                const isLast = i === roster.length - 1 && extraWorkers.length === 0;
-                return live ? liveRow(live, workerMeta.get(live.address), true, isLast, spec.specialty) : offlineRow(spec, isLast);
-              }))
-              .when(extraWorkers.length > 0, (el) =>
-                el.child(div().px(14).pt(10).pb(4).text_size(11.5).text_color(t.dim).child("Extra workers"))
-                  .children(extraWorkers.map((w, i) => liveRow(w, workerMeta.get(w.address), true, i === extraWorkers.length - 1)))
-              )
+              .when(liveWorkers.length === 0, (el) => el.child(div().px(14).pb(4).text_size(11.5).text_color(t.dim).child("None running")))
+              .children([...rosterLive.values()].map((w, i) =>
+                liveRow(w, workerMeta.get(w.address), true, i === rosterLive.size - 1 && extraWorkers.length === 0, w.specialty)
+              ))
+              .children(extraWorkers.map((w, i) => liveRow(w, workerMeta.get(w.address), true, i === extraWorkers.length - 1)))
               .when(others.length > 0, (el) =>
-                el.child(div().h(1).mx(14).my(10).bg(t.border))
-                  .child(div().px(14).pb(4).text_size(11.5).text_color(t.dim).child("Other live agents"))
-                  .children(others.map((o, i) => liveRow(o, workerMeta.get(o.address), false, i === others.length - 1)))
+                el.child(div().px(14).pt(10).pb(4).text_size(11.5).text_color(t.dim).child("Other agents"))
+                  .children(others.map((o) => liveRow(o, workerMeta.get(o.address), false, false)))
+              )
+              .child(div().h(1).mx(14).mt(10).mb(6).bg(t.border))
+              .when(shells.length > 0, (el) =>
+                el.child(h_flex().px(12).child(foldHead("terminals", `Terminals · ${shells.length}${busyShells ? ` (${busyShells} running)` : ""}`)))
+                  .when(Boolean(fold.terminals), (x) => x.children(shells.map(shellRow)))
+              )
+              .when(offlineRoster.length > 0, (el) =>
+                el.child(
+                  h_flex().px(12).items_center()
+                    .child(foldHead("offline", `Offline workers · ${offlineRoster.length}`))
+                    .when(startable.length > 0 && !this.confirmStartAll, (x) =>
+                      x.child(textBtn("start-all-roster", "Start all…", t.muted, (_e, cx) => { this.confirmStartAll = true; cx.notify(); }))
+                    )
+                )
+                  .when(this.confirmStartAll && startable.length > 0, (x) =>
+                    x.child(
+                      v_flex().mx(12).my(4).p(10).gap(8).rounded(6).border_1().border_color(t.input).bg(t.surface)
+                        .child(div().text_size(12).text_color(t.foreground).child(`Start ${startable.length} agents? Each one begins with a prompt and uses tokens right away.`))
+                        .child(
+                          h_flex().gap(6)
+                            .child(
+                              h_flex().id("start-all-go").h(24).px(9).items_center().rounded(5).bg(t.solid)
+                                .text_size(11.5).font_semibold().text_color(t.solid_foreground).cursor_pointer().hover((s) => s.opacity(0.88))
+                                .on_mouse_down("left", stop).on_click((_e, cx) => this.startRoster(startable, cx))
+                                .child(`Start ${startable.length}`)
+                            )
+                            .child(textBtn("start-all-cancel", "Cancel", t.muted, (_e, cx) => { this.confirmStartAll = false; cx.notify(); }))
+                        )
+                    )
+                  )
+                  .when(Boolean(fold.offline), (x) => x.children(offlineRoster.map((spec, i) => offlineRow(spec, i === offlineRoster.length - 1))))
               )
           )
       )

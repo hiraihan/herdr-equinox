@@ -1,5 +1,5 @@
 // Harness Detail mod: dialogs for worker detail (prompts, lineage, usage, follow-up),
-// starting Coordinator, spawning a Worker (enforcing MAX_WORKERS=20), and safe kill confirmation.
+// starting Coordinator, spawning a Worker (enforcing MAX_WORKERS=20), team recipes, and safe kill confirmation.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import {
@@ -26,6 +26,12 @@ const fmtUsd = (v) => {
   return `$${n.toFixed(2)}`;
 };
 const stripFrontmatter = (txt) => String(txt ?? "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "").trim();
+// `hc run --json` prints one object; its address is the terminal's id.
+const launchedAddress = (r) => {
+  try { return JSON.parse(r.stdout).address || null; } catch { return null; }
+};
+const findCoordinator = () => terminals().find((x) => x.state === "live"
+  && (x.labels?.["harness.role"] === "coordinator" || x.name === "stella" || x.name === "coordinator")) ?? null;
 async function buildLaunchArgs(cli, templateName, task) {
   let body = "";
   if (templateName) {
@@ -66,6 +72,8 @@ export default class HarnessDetail extends View {
     this.slugInput = InputState.new({ placeholder: "project-slug" });
     this.folderInput = InputState.new({ placeholder: p.folder || home() });
     this.taskInput = InputState.new({ placeholder: "First task for this worker…" });
+    this.goalInput = InputState.new({ placeholder: "What should the team achieve?" });
+    this.recipeId = null;
     this.modelInput = InputState.new({ placeholder: "e.g. deepseek-v4-pro" });
     this.inPriceInput = InputState.new({ placeholder: "0.30" });
     this.outPriceInput = InputState.new({ placeholder: "1.20" });
@@ -78,7 +86,7 @@ export default class HarnessDetail extends View {
     if (checking()) return;
     this.handle.focus();
     if (this.role === "detail" && p.workerId) this.loadWorker(p.workerId, cx);
-    if (this.role === "cli-settings" || this.role === "pricing-editor" || this.role === "new-menu") {
+    if (this.role === "cli-settings" || this.role === "pricing-editor" || this.role === "new-menu" || this.role === "recipe") {
       this.loadState(cx);
     }
     if (this.role === "new-menu") {
@@ -184,6 +192,27 @@ export default class HarnessDetail extends View {
     }));
   }
 
+  // Starts the coordinator with a first message. Returns an error text, or null when it runs.
+  async launchCoordinator(coordName, folder, task) {
+    const launch = await buildLaunchArgs(this.cli, "stella", task);
+    const r = await hc([
+      "run", "--json", "--bg", "--keep", "--name", "stella", "--cwd", folder,
+      "--label", "harness.role=coordinator", "--label", `harness.project=${coordName}`,
+      ...launch,
+    ]);
+    const addr = r.code === 0 ? launchedAddress(r) : null;
+    if (!addr) return r.stderr.trim() || `Could not start ${coordName}`;
+    await exec(CTL(), ["worker-upsert", "--id", addr, "--name", coordName, "--project", "coordinator", "--cwd", folder, "--kanban-col", "in_progress", "--lineage-event", "start_coordinator", "--lineage-actor", "user"]);
+    this.bumpRefresh();
+    this.showAgent(addr);
+    return null;
+  }
+
+  showAgent(addr) {
+    run("layout.select", { stack: "center-view", child: "agent-view" });
+    run("agent.focus", { terminal: addr });
+  }
+
   renderStartCoordinator(t, p, close) {
     const coordName = p.name || "Stella";
     const go = (cx) => {
@@ -192,21 +221,9 @@ export default class HarnessDetail extends View {
       this.busy = true; this.error = null; cx.notify();
       cx.spawn(async (cx) => {
         const standby = `Stand by as ${coordName}, the Harness coordinator/orchestrator. Check hc ls, adopt your role strictly as ${coordName} (not generic assistant), and greet briefly in one line.`;
-        const launch = await buildLaunchArgs(this.cli, "stella", standby);
-        const args = [
-          "run", "--bg", "--keep", "--name", "stella", "--cwd", folder,
-          "--label", "harness.role=coordinator", "--label", `harness.project=${coordName}`,
-          ...launch,
-        ];
-        const r = await hc(args);
+        this.error = await this.launchCoordinator(coordName, folder, standby);
         this.busy = false;
-        if (r.code !== 0) { this.error = r.stderr || "Could not start Stella"; cx.notify(); return; }
-        const addr = r.stdout.trim().split(/\s+/).pop();
-        if (addr) {
-          await exec(CTL(), ["worker-upsert", "--id", addr, "--name", coordName, "--project", "coordinator", "--cwd", folder, "--kanban-col", "in_progress", "--lineage-event", "start_coordinator", "--lineage-actor", "user"]);
-          this.bumpRefresh();
-          run("agent.focus", { terminal: addr });
-        }
+        if (this.error) { cx.notify(); return; }
         close();
       });
     };
@@ -232,24 +249,22 @@ export default class HarnessDetail extends View {
       cx.spawn(async (cx) => {
         const launch = await buildLaunchArgs(this.cli, "worker", task || `Stand by as worker "${slug}". Confirm readiness in one line.`);
         const args = [
-          "run", "--bg", "--keep", "--name", slug, "--cwd", folder,
+          "run", "--json", "--bg", "--keep", "--name", slug, "--cwd", folder,
           "--label", "harness.role=worker", "--label", `harness.project=${slug}`,
           ...launch,
         ];
         const r = await hc(args);
         this.busy = false;
-        if (r.code !== 0) { this.error = r.stderr || "Could not spawn worker"; cx.notify(); return; }
-        const addr = r.stdout.trim().split(/\s+/).pop();
-        if (addr) {
-          await exec(CTL(), [
-            "worker-upsert", "--id", addr, "--name", slug, "--project", slug, "--cwd", folder,
-            "--kanban-col", task ? "in_progress" : "queued",
-            ...(task ? ["--summary", task, "--prompt", task, "--prompt-from", "user"] : []),
-            "--lineage-event", "spawn_worker", "--lineage-actor", "user",
-          ]);
-          this.bumpRefresh();
-          run("agent.focus", { terminal: addr });
-        }
+        const addr = r.code === 0 ? launchedAddress(r) : null;
+        if (!addr) { this.error = r.stderr.trim() || "Could not spawn worker"; cx.notify(); return; }
+        await exec(CTL(), [
+          "worker-upsert", "--id", addr, "--name", slug, "--project", slug, "--cwd", folder,
+          "--kanban-col", task ? "in_progress" : "queued",
+          ...(task ? ["--summary", task, "--prompt", task, "--prompt-from", "user"] : []),
+          "--lineage-event", "spawn_worker", "--lineage-actor", "user",
+        ]);
+        this.bumpRefresh();
+        this.showAgent(addr);
         close();
       });
     };
@@ -271,11 +286,87 @@ export default class HarnessDetail extends View {
     ], [div().flex_1(), this.btn("sw-cancel", "Cancel", t, close), this.btn("sw-go", this.busy ? "Spawning…" : "Spawn", t, (_e, cx) => go(cx), "primary", !this.busy && liveWorkers < 20)], close);
   }
 
+  renderRecipe(t, p, close) {
+    const cfg = this.storeState?.config;
+    const coordName = cfg?.coordinator_name || "Stella";
+    const roster = cfg?.roster ?? [];
+    const recipes = cfg?.recipes ?? [];
+    const recipe = recipes.find((r) => r.id === this.recipeId) ?? recipes[0] ?? null;
+    const coord = findCoordinator();
+    const nameOf = (id) => roster.find((r) => r.id === id)?.name ?? id;
+
+    const go = (cx) => {
+      if (this.busy || !recipe) return;
+      const goal = this.goalInput.value().trim();
+      const folder = this.folderInput.value().trim() || home();
+      if (!goal) { this.error = "Describe the goal first."; cx.notify(); return; }
+      this.busy = true; this.error = null; cx.notify();
+      const brief = [
+        `Run the team recipe "${recipe.name}" in ${folder}.`,
+        `Goal: ${goal}`,
+        "Steps, in order. Pass each step's result to the next, and start the next step only when the previous one is done:",
+        ...recipe.steps.map((s, i) => `${i + 1}. ${nameOf(s.worker)} (${s.worker}): ${s.task}`),
+        "Track every step in Kanban. Escalate decisions to the Inbox. Finish with one short summary for the user.",
+      ].join("\n");
+      cx.spawn(async (cx) => {
+        if (coord) {
+          const r = await hc(["send", coord.address, brief]);
+          this.error = r.code === 0 ? null : (r.stderr.trim() || `Could not reach ${coordName}`);
+          if (!this.error) this.showAgent(coord.address);
+        } else {
+          this.error = await this.launchCoordinator(coordName, folder, brief);
+        }
+        this.busy = false;
+        if (this.error) { cx.notify(); return; }
+        await exec(CTL(), ["event", "recipe.run", JSON.stringify({ recipe: recipe.id, goal, folder })]);
+        close();
+      });
+    };
+
+    const field = (label, state, isMono) =>
+      v_flex().gap(6).child(div().text_size(12).text_color(t.muted).child(label)).child(
+        h_flex().h(34).px(10).items_center().rounded(6).border_1().border_color(t.input).bg(t.background)
+          .child(Input.new(state).flex_1().min_w(0).h_full().text_size(12.5).text_color(t.foreground).when(isMono, (el) => el.font_family(mono()).text_size(12)))
+      );
+
+    return this.frame(t, "team-recipe", "Run a team recipe", coord ? `${coordName} (${coord.address}) coordinates` : `Starts ${coordName} with this brief`, [
+      h_flex().gap(6).flex_wrap().children(recipes.map((r) => {
+        const on = r === recipe;
+        return h_flex().id(`rcp-${r.id}`).h(28).px(11).items_center().rounded(5)
+          .bg(on ? t.selected : t.surface).border_1().border_color(on ? t.accent : t.border)
+          .text_size(12).text_color(on ? t.foreground : t.muted)
+          .cursor_pointer().hover((s) => s.bg(t.hover)).on_mouse_down("left", stop)
+          .on_click((_e, cx) => { this.recipeId = r.id; cx.notify(); })
+          .child(r.name);
+      })),
+      field("Goal", this.goalInput, false),
+      field("Repository / folder", this.folderInput, true),
+      coord ? null : v_flex().gap(6).child(div().text_size(12).text_color(t.muted).child(`${coordName}'s CLI`)).child(this.cliPicker(t)),
+      div().id("recipe-steps").flex_1().min_h(0).overflow_y_scrollbar().rounded(6).border_1().border_color(t.border).bg(t.background)
+        .child(
+          v_flex().p(12).gap(10).children((recipe?.steps ?? []).map((s, i) =>
+            h_flex().gap(10).items_start()
+              .child(div().w(14).flex_none().font_family(mono()).text_size(11.5).text_color(t.dim).child(String(i + 1)))
+              .child(div().w(72).flex_none().text_size(12.5).font_medium().text_color(t.foreground).child(nameOf(s.worker)))
+              .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(s.task))
+          ))
+        ),
+      this.error ? div().text_size(12).text_color(t.blocked).child(this.error) : null,
+    ], [
+      div().text_size(11).text_color(t.dim).child("Edit recipes in config.json"),
+      div().flex_1(),
+      this.btn("rc-cancel", "Cancel", t, close),
+      this.btn("rc-go", this.busy ? "Sending…" : (coord ? `Send to ${coordName}` : `Start ${coordName} & run`), t, (_e, cx) => go(cx), "primary", !this.busy && Boolean(recipe)),
+    ], close);
+  }
+
   renderConfirmKill(t, p, close) {
     const go = (cx) => {
       if (this.busy) return;
       this.busy = true; cx.notify();
       cx.spawn(async () => {
+        // Link its session while the process still runs, so its cost stays known.
+        await exec(CTL(), ["usage-live"], { timeout: 60000 }).catch(() => {});
         await exec(CTL(), ["worker-log", "--id", p.workerId, "--actor", "user", "--event", "killed", "Stopped from Harness detail dialog"]);
         await exec(CTL(), ["worker-upsert", "--id", p.workerId, "--kanban-col", "done"]);
         await hc(["kill", p.workerId]);
@@ -341,15 +432,15 @@ export default class HarnessDetail extends View {
     const projStats = projKey && this.storeState?.usage?.by_project
       ? this.storeState.usage.by_project.find((x) => x.project === projKey) ?? null
       : null;
-    const hasManualUsage = Boolean(usage && (usage.input_tokens || usage.output_tokens));
+    const hasOwnUsage = Boolean(usage && (usage.input_tokens || usage.output_tokens));
     const rangeLbl = this.storeState?.usage?.range || "14d";
-    const tokLabel = hasManualUsage ? "Tokens" : `Proj (${rangeLbl})`;
-    const tokVal = hasManualUsage
+    const tokLabel = hasOwnUsage ? "Tokens" : `Proj (${rangeLbl})`;
+    const tokVal = hasOwnUsage
       ? fmtNum((usage.input_tokens || 0) + (usage.output_tokens || 0))
       : (projStats ? fmtNum(projStats.total) : "—");
-    const costLabel = hasManualUsage ? "Cost" : "Proj cost";
-    const costVal = hasManualUsage
-      ? (usage?.cost_usd != null ? fmtUsd(usage.cost_usd) : "—")
+    const costLabel = hasOwnUsage ? "Cost" : "Proj cost";
+    const costVal = hasOwnUsage
+      ? (usage.cost_usd != null ? `${fmtUsd(usage.cost_usd)}${usage.has_unpriced ? "+" : ""}` : "—")
       : (projStats ? `${fmtUsd(projStats.est_cost_usd)}${projStats.has_unpriced && projStats.est_cost_usd != null ? "+" : ""}` : "—");
 
     let content;
@@ -362,7 +453,7 @@ export default class HarnessDetail extends View {
             .child(kpi(tokLabel, tokVal, true))
             .child(kpi(costLabel, costVal, true))
         )
-        .when(!hasManualUsage && Boolean(projStats), (el) =>
+        .when(!hasOwnUsage && Boolean(projStats), (el) =>
           el.child(div().text_size(11).text_color(t.dim).child(`Matched project "${projStats.project}" across ${projStats.messages} turns · cache hit ${projStats.cache_hit_pct != null ? `${projStats.cache_hit_pct.toFixed(1)}%` : "—"}.`))
         )
         .child(
@@ -667,6 +758,17 @@ export default class HarnessDetail extends View {
       });
     };
 
+    const openRecipes = () => {
+      openOverlay({
+        mod: "harness-detail",
+        kind: "dialog",
+        frame: "none",
+        width: 560,
+        height: 560,
+        props: { role: "recipe", folder: sp?.folder || home(), cli: this.defaultCli || "agy" },
+      });
+    };
+
     return v_flex().id("eq-new-menu").track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") { close(); cx.stop_propagation(); }
@@ -684,6 +786,7 @@ export default class HarnessDetail extends View {
       ))
       .child(div().h(1).mx(6).my(4).bg(t.border))
       .child(row("nm-worker", svg("mods/workspace-chrome/plus.svg").size(14).text_color(t.accent), "New worker…", openWorkerDialog))
+      .child(row("nm-recipe", svg("mods/workspace-chrome/layers.svg").size(14).text_color(t.accent), "Run a team recipe…", openRecipes))
       .child(row("nm-space", svg("mods/workspace-chrome/folder-plus.svg").size(14).text_color(t.muted), "New space", () => run("space.new")));
   }
 
@@ -697,6 +800,7 @@ export default class HarnessDetail extends View {
     if (this.role === "new-menu") return this.renderNewMenu(t, p, close);
     if (this.role === "start-coordinator") return this.renderStartCoordinator(t, p, close);
     if (this.role === "spawn-worker") return this.renderSpawnWorker(t, p, close);
+    if (this.role === "recipe") return this.renderRecipe(t, p, close);
     if (this.role === "confirm-kill") return this.renderConfirmKill(t, p, close);
     return this.renderDetail(t, p, close);
   }

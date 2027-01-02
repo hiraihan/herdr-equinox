@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Local state store, GitHub collector, and real token usage scanner for Herdr Harness."""
 import argparse
+import contextlib
 import datetime
+import fcntl
 import glob
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -17,6 +20,12 @@ EVENTS_PATH = os.path.join(BASE, "state.jsonl")
 WORKERS_DIR = os.path.join(BASE, "workers")
 GH_CACHE_PATH = os.path.join(BASE, "gh-cache.json")
 USAGE_CACHE_PATH = os.path.join(BASE, "usage-cache.json")
+TODAY_CACHE_PATH = os.path.join(BASE, "today-cache.json")
+HC = os.path.join(HOME, ".local", "bin", "herdr-core")
+HERDR_APP = os.path.join(HOME, ".local", "bin", "herdr-app")
+HERDR_ICON = os.path.join(HOME, ".local", "share", "herdr-app", "herdr-app.svg")
+# hc addresses ("t2s", "machine/t7") or terminal names.
+WORKER_ID_RE = re.compile(r"(?:[a-z0-9][a-z0-9_.-]{0,31}/)?[A-Za-z0-9_-]{1,32}")
 
 DEFAULT_ROSTER = [
     {"id": "luna", "name": "Luna", "specialty": "documents", "summary": "Docs, specs, ADRs, README", "template": "luna", "cli": "claude"},
@@ -38,17 +47,73 @@ DEFAULT_PRICING = {
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0, "cache_write_1h": 8.0},
     "claude-sonnet-5-6": {"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write_5m": 2.5, "cache_write_1h": 4.0},
     "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write_5m": 2.5, "cache_write_1h": 4.0},
-    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.20},
+    "claude-haiku-5-5": {
+        "input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.20,
+        "tiers": [
+            {"max_prompt_tokens": 100000, "input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.20},
+            {"max_prompt_tokens": None, "input": 0.50, "output": 2.50, "cache_read": 0.05, "cache_write_5m": 0.625, "cache_write_1h": 1.00},
+        ],
+    },
     "gemini-4-carbon": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0, "cache_write_1h": 5.0},
     "gemini-4-neon": {"input": 3.0, "output": 15.0, "cache_read": 0.15, "cache_write_5m": 3.75, "cache_write_1h": 3.75},
     "gemini-4-hydrogen": {"input": 1.50, "output": 7.50, "cache_read": 0.075, "cache_write_5m": 1.875, "cache_write_1h": 1.875},
     "gemini-helium": {"input": 1.50, "output": 7.50, "cache_read": 0.075, "cache_write_5m": 1.875, "cache_write_1h": 1.875},
     "deepseek-v4.1-flash-free": {"input": 0.0, "output": 0.0, "cache_read": 0.0, "cache_write_5m": 0.0, "cache_write_1h": 0.0},
-    "deepseek-v4.1-flash": {"input": 0.30, "output": 1.20, "cache_read": 0.006, "cache_write_5m": 0.30, "cache_write_1h": 0.30},
-    "deepseek-v4-flash": {"input": 0.30, "output": 1.20, "cache_read": 0.006, "cache_write_5m": 0.30, "cache_write_1h": 0.30},
+    "deepseek-v4.1-flash": {
+        "input": 0.30, "output": 1.20, "cache_read": 0.006, "cache_write_5m": 0.30, "cache_write_1h": 0.30,
+        "peak_windows_utc": {"days": [0, 1, 2, 3, 4], "ranges": [["01:00", "04:00"], ["06:00", "10:00"]]},
+        "off_peak": {"input": 0.15, "output": 0.60, "cache_read": 0.003, "cache_write_5m": 0.15, "cache_write_1h": 0.15},
+    },
+    "deepseek-v4-flash": {
+        "input": 0.30, "output": 1.20, "cache_read": 0.006, "cache_write_5m": 0.30, "cache_write_1h": 0.30,
+        "peak_windows_utc": {"days": [0, 1, 2, 3, 4], "ranges": [["01:00", "04:00"], ["06:00", "10:00"]]},
+        "off_peak": {"input": 0.15, "output": 0.60, "cache_read": 0.003, "cache_write_5m": 0.15, "cache_write_1h": 0.15},
+    },
     "glm-5.3-flash": {"input": 0.15, "output": 0.50, "cache_read": 0.03, "cache_write_5m": 0.15, "cache_write_1h": 0.15},
     "minimax-m3.1-flash": {"input": 0.15, "output": 0.60, "cache_read": 0.015, "cache_write_5m": 0.15, "cache_write_1h": 0.15},
 }
+
+DEFAULT_PRICING_META = {
+    "updated_at": "2027-01-02",
+    "sources": {
+        "anthropic": "Anthropic API pricing (claude-* models; USD per 1M tokens)",
+        "google_ai": "Google AI / Gemini API pricing (gemini-* models; USD per 1M tokens)",
+        "deepseek": "DeepSeek API pricing (peak vs off-peak UTC windows; USD per 1M tokens)",
+        "z_ai_litellm": "Z.ai / LiteLLM pricing catalog (glm-* models; USD per 1M tokens)",
+        "openrouter": "OpenRouter model catalog (minimax-* and routed aliases; USD per 1M tokens)",
+    },
+    "caveats": [
+        "claude-haiku-5-5 uses tiered pricing: prompt context (input + cache_read + cache_write) <= 100K tokens at $0.10/$0.50/$0.01 vs > 100K at $0.50/$2.50/$0.05 per 1M tokens (proportional 5m/1h cache write rates).",
+        "deepseek-v4.1-flash and deepseek-v4-flash use peak pricing Mon-Fri 01:00-04:00 and 06:00-10:00 UTC ($0.30/$1.20/$0.006) and off-peak pricing outside those windows ($0.15/$0.60/$0.003); records without timestamps fall back to peak/standard rates.",
+        "cache_write rates fall back conservatively to cache_write_5m or input rate when ephemeral TTL breakdowns are absent.",
+        "Estimates are API-equivalent USD values; subscription plans and custom provider aliases may differ.",
+    ],
+}
+
+# Team recipes: ordered steps the coordinator runs, each handing its result to the next.
+DEFAULT_RECIPES = [
+    {"id": "redesign", "name": "Redesign", "steps": [
+        {"worker": "ayla", "task": "Research references and constraints; write a short brief with concrete directions."},
+        {"worker": "veronica", "task": "Implement the design from the brief, responsive and accessible."},
+        {"worker": "may", "task": "Verify in a browser at desktop and mobile widths; report regressions."},
+    ]},
+    {"id": "feature", "name": "New feature", "steps": [
+        {"worker": "alice", "task": "Write the spec: scope, contracts, acceptance checks."},
+        {"worker": "clara", "task": "Implement the backend and logic to the spec."},
+        {"worker": "veronica", "task": "Build the UI against the finished contracts."},
+        {"worker": "may", "task": "Test the acceptance checks and edge cases."},
+    ]},
+    {"id": "bugfix", "name": "Fix bug", "steps": [
+        {"worker": "watson", "task": "Reproduce the bug and find the root cause with evidence."},
+        {"worker": "clara", "task": "Fix the root cause with the smallest correct change."},
+        {"worker": "may", "task": "Add a regression test and verify the fix."},
+    ]},
+    {"id": "release", "name": "Pre-release check", "steps": [
+        {"worker": "claire", "task": "Review the pending diff against the spec and repo standards."},
+        {"worker": "eve", "task": "Audit the diff for auth, secret and dependency risks."},
+        {"worker": "vallen", "task": "Prepare commits and release notes. Do not push, tag or publish without the user's approval."},
+    ]},
+]
 
 DEFAULT_CONFIG = {
     "coordinator_name": "Stella",
@@ -60,6 +125,9 @@ DEFAULT_CONFIG = {
     "gh_poll_seconds": 120,
     "usage_days": 14,
     "held_connectors": ["slack", "teams", "jira"],
+    "daily_budget_usd": None,
+    "recipes": DEFAULT_RECIPES,
+    "pricing_meta": DEFAULT_PRICING_META,
     "pricing": DEFAULT_PRICING,
     "roster": DEFAULT_ROSTER,
 }
@@ -79,19 +147,79 @@ def lookup_price(model, pricing):
     return None
 
 
-def estimate_cost(model, inp, out, cache_read, cw_5m, cw_1h, recorded_cost, pricing):
+def _hhmm_to_minutes(s):
+    hh, mm = str(s).split(":", 1)
+    return int(hh) * 60 + int(mm)
+
+
+def is_peak_utc(ts_utc, windows):
+    """Return True during configured UTC peak windows; fallback True when timestamp is unavailable."""
+    if ts_utc is None or not isinstance(windows, dict):
+        return True
+    dt = ts_utc.astimezone(datetime.timezone.utc)
+    days = windows.get("days")
+    if isinstance(days, list) and dt.weekday() not in days:
+        return False
+    cur_min = dt.hour * 60 + dt.minute
+    for rng in windows.get("ranges") or []:
+        if not isinstance(rng, (list, tuple)) or len(rng) != 2:
+            continue
+        try:
+            start_m = _hhmm_to_minutes(rng[0])
+            end_m = _hhmm_to_minutes(rng[1])
+        except Exception:
+            continue
+        if start_m <= cur_min < end_m:
+            return True
+    return False
+
+
+def resolve_effective_rate(rate, inp, cache_read, cw_5m, cw_1h, ts_utc=None):
+    eff = dict(rate)
+    off_peak = rate.get("off_peak")
+    if isinstance(off_peak, dict) and not is_peak_utc(ts_utc, rate.get("peak_windows_utc")):
+        eff.update(off_peak)
+    tiers = eff.get("tiers")
+    if isinstance(tiers, list) and tiers:
+        prompt_tokens = int(inp or 0) + int(cache_read or 0) + int(cw_5m or 0) + int(cw_1h or 0)
+        ordered = sorted(
+            (t for t in tiers if isinstance(t, dict)),
+            key=lambda t: (t.get("max_prompt_tokens") is None, int(t["max_prompt_tokens"]) if t.get("max_prompt_tokens") is not None else 0),
+        )
+        for tier in ordered:
+            limit = tier.get("max_prompt_tokens")
+            if limit is None or prompt_tokens <= int(limit):
+                eff.update(tier)
+                break
+    return eff
+
+
+def price_record(model, inp, out, cache_read, cw_5m, cw_1h, recorded_cost, pricing, ts_utc=None):
     rate = lookup_price(model, pricing)
     if rate is not None:
-        return (
-            (inp * float(rate.get("input") or 0.0))
-            + (out * float(rate.get("output") or 0.0))
-            + (cache_read * float(rate.get("cache_read") or 0.0))
-            + (cw_5m * float(rate.get("cache_write_5m") or rate.get("input") or 0.0))
-            + (cw_1h * float(rate.get("cache_write_1h") or rate.get("cache_write_5m") or rate.get("input") or 0.0))
-        ) / 1_000_000.0, True
+        eff = resolve_effective_rate(rate, inp, cache_read, cw_5m, cw_1h, ts_utc=ts_utc)
+        in_rate = float(eff.get("input") or 0.0)
+        out_rate = float(eff.get("output") or 0.0)
+        cr_rate = float(eff.get("cache_read") or 0.0)
+        cw5_rate = float(eff.get("cache_write_5m") if eff.get("cache_write_5m") is not None else in_rate)
+        cw1_rate = float(eff.get("cache_write_1h") if eff.get("cache_write_1h") is not None else cw5_rate)
+        cost = (
+            (inp * in_rate)
+            + (out * out_rate)
+            + (cache_read * cr_rate)
+            + (cw_5m * cw5_rate)
+            + (cw_1h * cw1_rate)
+        ) / 1_000_000.0
+        savings = max(0.0, cache_read * (in_rate - cr_rate)) / 1_000_000.0
+        return cost, savings, True
     if recorded_cost is not None and recorded_cost > 0:
-        return float(recorded_cost), True
-    return None, False
+        return float(recorded_cost), 0.0, True
+    return None, 0.0, False
+
+
+def estimate_cost(model, inp, out, cache_read, cw_5m, cw_1h, recorded_cost, pricing, ts_utc=None):
+    cost, _savings, priced = price_record(model, inp, out, cache_read, cw_5m, cw_1h, recorded_cost, pricing, ts_utc=ts_utc)
+    return cost, priced
 
 
 def now_iso():
@@ -128,12 +256,40 @@ def read_json(path, fallback=None):
         return fallback
 
 
+def _merge_default_pricing(saved_pricing):
+    """Attach new default metadata (tiers, peak_windows_utc, off_peak) in memory
+    when a saved entry still matches the flat DEFAULT_PRICING base rates."""
+    if not isinstance(saved_pricing, dict):
+        return dict(DEFAULT_PRICING)
+    flat_keys = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")
+    merged = {}
+    for k, v in saved_pricing.items():
+        if isinstance(v, dict) and k in DEFAULT_PRICING:
+            d = DEFAULT_PRICING[k]
+            entry = dict(v)
+            base_matches = all(
+                float(v.get(fk)) == float(d.get(fk))
+                for fk in flat_keys
+                if fk in v and fk in d and v.get(fk) is not None and d.get(fk) is not None
+            ) and all(fk in v for fk in flat_keys)
+            if base_matches and "tiers" not in entry and "off_peak" not in entry:
+                for extra in ("tiers", "peak_windows_utc", "off_peak"):
+                    if extra in d:
+                        entry[extra] = d[extra]
+            merged[k] = entry
+        else:
+            merged[k] = v
+    return merged
+
+
 def load_config():
     ensure_dirs()
     cfg = dict(DEFAULT_CONFIG)
     saved = read_json(CONFIG_PATH, {})
     if isinstance(saved, dict):
         cfg.update(saved)
+        if "pricing" in saved:
+            cfg["pricing"] = _merge_default_pricing(saved["pricing"])
     return cfg
 
 
@@ -186,7 +342,9 @@ def load_inbox():
 
 
 def worker_path(worker_id):
-    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in worker_id)
+    if not WORKER_ID_RE.fullmatch(worker_id):
+        raise SystemExit(f"invalid worker id: {worker_id[:80]!r}")
+    safe = worker_id.replace("/", "_")
     return os.path.join(WORKERS_DIR, f"{safe}.json")
 
 
@@ -212,6 +370,22 @@ def load_worker(worker_id):
     }
 
 
+@contextlib.contextmanager
+def edit_worker(worker_id):
+    """Read-modify-write one worker record; agents and the UI write them concurrently."""
+    path = worker_path(worker_id)
+    ensure_dirs()
+    # Read-only open: closing a writable one would wake the UI's folder watch.
+    fd = os.open(os.path.join(WORKERS_DIR, ".lock"), os.O_RDONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        w = load_worker(worker_id)
+        yield w
+        atomic_write_json(path, w)
+    finally:
+        os.close(fd)
+
+
 def load_workers():
     ensure_dirs()
     out = []
@@ -225,14 +399,33 @@ def load_workers():
     return out
 
 
-def parse_iso_local_date(ts_str):
+def parse_iso_utc(ts_str):
     if not ts_str:
         return None
     try:
         dt = datetime.datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
-        return dt.astimezone().date()
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
     except Exception:
         return None
+
+
+def parse_iso_local_date(ts_str):
+    dt = parse_iso_utc(ts_str)
+    return dt.astimezone().date() if dt is not None else None
+
+
+def today_cache_from_usage(usage_today, updated_at=None):
+    return {
+        "date": str(usage_today["date"]),
+        "updated_at": str(updated_at or now_iso()),
+        "input_tokens": int(usage_today.get("input") or 0),
+        "output_tokens": int(usage_today.get("output") or 0),
+        "cache_tokens": int(usage_today.get("cache") or 0),
+        "cost_usd": round(float(usage_today["est_cost_usd"]), 4) if usage_today.get("has_cost") and usage_today.get("est_cost_usd") is not None else None,
+        "has_unpriced": bool(usage_today.get("has_unpriced", False)),
+    }
 
 
 def calc_cache_hit_pct(inp, cache_read, cache_write=0):
@@ -266,6 +459,7 @@ def bucket_series(series, max_bars=28):
                 "total": r["total"],
                 "est_cost_usd": round(r["est_cost_usd"], 4) if r["has_cost"] else None,
                 "has_cost": r["has_cost"],
+                "cache_savings_usd": round(r["cache_savings_usd"], 4),
                 "cache_hit_pct": calc_cache_hit_pct(r["input"], r["cache_read"], r["cache_write"]),
                 "claude_total": r["claude_total"],
                 "opencode_total": r["opencode_total"],
@@ -294,6 +488,7 @@ def bucket_series(series, max_bars=28):
             "total": sum(x["total"] for x in chunk),
             "est_cost_usd": round(sum(x["est_cost_usd"] for x in chunk), 4) if has_cost else None,
             "has_cost": has_cost,
+            "cache_savings_usd": round(sum(x["cache_savings_usd"] for x in chunk), 4),
             "cache_hit_pct": calc_cache_hit_pct(inp, cr, cw),
             "claude_total": sum(x["claude_total"] for x in chunk),
             "opencode_total": sum(x["opencode_total"] for x in chunk),
@@ -303,29 +498,10 @@ def bucket_series(series, max_bars=28):
     return buckets
 
 
-def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
-    today = datetime.datetime.now().astimezone().date()
-    if from_str or to_str:
-        start_date = datetime.date.fromisoformat(from_str) if from_str else datetime.date(2020, 1, 1)
-        end_date = datetime.date.fromisoformat(to_str) if to_str else today
-        if start_date > end_date:
-            start_date, end_date = end_date, start_date
-        label = "custom"
-    elif range_name == "all":
-        start_date = None
-        end_date = today
-        label = "all"
-    else:
-        presets = {"7d": 7, "14d": 14, "30d": 30, "90d": 90}
-        n = presets.get(range_name) if range_name in presets else (int(days) if days else 14)
-        n = max(1, min(3650, n))
-        start_date = today - datetime.timedelta(days=n - 1)
-        end_date = today
-        label = range_name if range_name in presets else f"{n}d"
-
-    cfg = load_config()
-    pricing = cfg.get("pricing") if isinstance(cfg.get("pricing"), dict) else DEFAULT_PRICING
-    records = []  # (source, date_obj, model, inp, out, cache_read, cw_5m, cw_1h, recorded_cost, project)
+def collect_records(start_date, end_date, sessions=None):
+    """One record per model turn between two dates (start None: no lower bound).
+    sessions: only these agent session ids."""
+    records = []  # (source, date_obj, model, inp, out, cache_read, cw_5m, cw_1h, recorded_cost, project, session, ts_utc, client)
 
     # 1. Claude Code JSONL transcripts (dedupe streaming chunks by message.id)
     claude_root = os.path.join(HOME, ".claude", "projects")
@@ -335,15 +511,18 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
         cutoff_ts = datetime.datetime.combine(start_date, datetime.time.min).astimezone().timestamp() - 86400 if start_date else 0
         seen = {}
         files = []
-        for pattern in (os.path.join(claude_root, "*", "*.jsonl"), os.path.join(claude_root, "*", "*", "subagents", "*.jsonl")):
-            for path in glob.glob(pattern):
-                try:
-                    if os.path.getmtime(path) >= cutoff_ts:
-                        files.append(path)
-                except OSError:
-                    continue
+        for sid in (["*"] if sessions is None else sorted(sessions)):
+            for pattern in (os.path.join(claude_root, "*", f"{sid}.jsonl"), os.path.join(claude_root, "*", sid, "subagents", "*.jsonl")):
+                for path in glob.glob(pattern):
+                    try:
+                        if os.path.getmtime(path) >= cutoff_ts:
+                            files.append(path)
+                    except OSError:
+                        continue
         for path in files:
             file_cwd = ""
+            parent = os.path.dirname(path)
+            session = os.path.basename(os.path.dirname(parent)) if os.path.basename(parent) == "subagents" else os.path.basename(path)[:-len(".jsonl")]
             try:
                 with open(path, "r", encoding="utf-8", errors="ignore") as fh:
                     for line in fh:
@@ -369,7 +548,8 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
                         usage = msg.get("usage")
                         if not isinstance(usage, dict):
                             continue
-                        d = parse_iso_local_date(j.get("timestamp"))
+                        ts_utc = parse_iso_utc(j.get("timestamp"))
+                        d = ts_utc.astimezone().date() if ts_utc is not None else None
                         if d is None or d > end_date or (start_date and d < start_date):
                             continue
                         mid = msg.get("id") or f"{path}:{j.get('uuid') or j.get('timestamp')}"
@@ -384,11 +564,11 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
                             cw_5m = cw_total
                         prev = seen.get(mid)
                         if prev is None or (inp + out + cr + cw_5m + cw_1h) >= (prev[2] + prev[3] + prev[4] + prev[5] + prev[6]):
-                            seen[mid] = (d, msg.get("model") or "claude", inp, out, cr, cw_5m, cw_1h, project_label(file_cwd))
+                            seen[mid] = (d, msg.get("model") or "claude", inp, out, cr, cw_5m, cw_1h, project_label(file_cwd), session, ts_utc)
             except OSError:
                 continue
-        for d, model, inp, out, cr, cw_5m, cw_1h, proj in seen.values():
-            records.append(("claude", d, model, inp, out, cr, cw_5m, cw_1h, None, proj))
+        for d, model, inp, out, cr, cw_5m, cw_1h, proj, session, ts_utc in seen.values():
+            records.append(("claude", d, model, inp, out, cr, cw_5m, cw_1h, None, proj, session, ts_utc, "claude"))
 
     # 2. OpenCode SQLite DB (read-only)
     oc_db = os.path.join(HOME, ".local", "share", "opencode", "opencode.db")
@@ -399,12 +579,15 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
             con = sqlite3.connect(f"file:{oc_db}?mode=ro", uri=True, timeout=3.0)
             try:
                 cur = con.execute(
-                    "SELECT m.time_created, m.data, s.directory FROM session_message m LEFT JOIN session_v2 s ON m.session_id = s.id WHERE m.type='assistant' AND m.time_created >= ?",
+                    "SELECT m.time_created, m.data, s.directory, m.session_id FROM session_message m LEFT JOIN session_v2 s ON m.session_id = s.id WHERE m.type='assistant' AND m.time_created >= ?",
                     (cutoff_ms,),
                 )
-                for ts_ms, raw, s_dir in cur:
+                for ts_ms, raw, s_dir, session in cur:
+                    if sessions is not None and session not in sessions:
+                        continue
                     try:
-                        d = datetime.datetime.fromtimestamp(ts_ms / 1000.0).astimezone().date()
+                        ts_utc = datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=datetime.timezone.utc)
+                        d = ts_utc.astimezone().date()
                     except Exception:
                         continue
                     if d > end_date or (start_date and d < start_date):
@@ -425,7 +608,7 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
                     model = model_obj.get("id") or data.get("modelID") or "opencode"
                     cost = data.get("cost")
                     cost_val = float(cost) if isinstance(cost, (int, float)) else None
-                    records.append(("opencode", d, model, inp, out, cr, cw, 0, cost_val, project_label(s_dir)))
+                    records.append(("opencode", d, model, inp, out, cr, cw, 0, cost_val, project_label(s_dir), session, ts_utc, "opencode"))
             finally:
                 con.close()
         except Exception:
@@ -462,6 +645,9 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
             except OSError:
                 continue
             conv_id = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(path))))
+            if sessions is not None and conv_id not in sessions:
+                continue
+            client = "antigravity" if "antigravity" in path.lower() else "gemini"
             proj = project_label(gem_cwd_map.get(conv_id, ""))
             try:
                 with open(path, "r", encoding="utf-8", errors="ignore") as fh:
@@ -476,7 +662,8 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
                         out = j.get("output_tokens")
                         if not isinstance(inp, (int, float)) and not isinstance(out, (int, float)):
                             continue
-                        d = parse_iso_local_date(j.get("created_at"))
+                        ts_utc = parse_iso_utc(j.get("created_at"))
+                        d = ts_utc.astimezone().date() if ts_utc is not None else None
                         if d is None or d > end_date or (start_date and d < start_date):
                             continue
                         key = (conv_id, j.get("step_index"), j.get("created_at"))
@@ -489,11 +676,173 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
                             int(out or 0),
                             int(j.get("cache_read_tokens") or 0),
                             proj,
+                            conv_id,
+                            ts_utc,
+                            client,
                         )
             except OSError:
                 continue
-        for d, model, inp, out, cr, proj in seen_gem.values():
-            records.append(("gemini", d, model, inp, out, cr, 0, 0, None, proj))
+        for d, model, inp, out, cr, proj, session, ts_utc, client in seen_gem.values():
+            records.append(("gemini", d, model, inp, out, cr, 0, 0, None, proj, session, ts_utc, client))
+
+    return sources_available, records
+
+
+def sum_records(records, pricing):
+    out = {"input_tokens": 0, "output_tokens": 0, "cache_tokens": 0, "cost_usd": None, "has_unpriced": False}
+    for _source, _d, model, inp, outp, cr, cw_5m, cw_1h, rec_cost, _proj, _session, ts_utc, _client in records:
+        out["input_tokens"] += inp
+        out["output_tokens"] += outp
+        out["cache_tokens"] += cr + cw_5m + cw_1h
+        cost, _savings, priced = price_record(model, inp, outp, cr, cw_5m, cw_1h, rec_cost, pricing, ts_utc=ts_utc)
+        if priced:
+            out["cost_usd"] = (out["cost_usd"] or 0.0) + cost
+        elif inp or outp or cr or cw_5m or cw_1h:
+            out["has_unpriced"] = True
+    if out["cost_usd"] is not None:
+        out["cost_usd"] = round(out["cost_usd"], 4)
+    return out
+
+
+def hc_json(*args):
+    try:
+        proc = subprocess.run([HC, *args, "--json"], capture_output=True, text=True, timeout=10)
+        return json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def agent_session(pid):
+    """The session id the agent process has open now, or None (OpenCode doesn't expose one)."""
+    # Claude Code: sessions/<pid>.json; procStart guards against a reused pid.
+    rec = read_json(os.path.join(HOME, ".claude", "sessions", f"{pid}.json"))
+    if isinstance(rec, dict) and rec.get("sessionId"):
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                started = fh.read().rsplit(")", 1)[1].split()[19]
+        except (OSError, IndexError):
+            return None
+        if str(rec.get("procStart")) == started:
+            return str(rec["sessionId"])
+    # Antigravity: holds presence/<conversation>.lock open.
+    for fd in glob.glob(f"/proc/{pid}/fd/*"):
+        try:
+            target = os.readlink(fd)
+        except OSError:
+            continue
+        if os.path.basename(os.path.dirname(target)) == "presence" and target.endswith(".lock"):
+            return os.path.basename(target)[:-len(".lock")]
+    return None
+
+
+def refresh_live_usage():
+    """Today's cost across all agents, and each tracked worker's own usage from its sessions."""
+    pricing = load_config().get("pricing") or DEFAULT_PRICING
+    today = datetime.datetime.now().astimezone().date()
+    _sources, records = collect_records(today, today)
+    today_out = {"date": today.isoformat(), "updated_at": now_iso(), **sum_records(records, pricing)}
+    atomic_write_json(TODAY_CACHE_PATH, today_out)
+
+    listing = hc_json("ls")
+    rows = listing.get("terminals", []) if isinstance(listing, dict) else (listing or [])
+    live = {t.get("address") for t in rows if t.get("state") == "live"}
+    linked = {}
+    for w in load_workers():
+        ids = list(w.get("sessions") or [])
+        if w["id"] in live:
+            term = hc_json("get", w["id"]) or {}
+            pid = (term.get("foreground") or {}).get("pid")
+            sid = agent_session(pid) if pid else None
+            if sid and sid not in ids:
+                ids.append(sid)
+        if ids:
+            linked[w["id"]] = (w, ids)
+
+    wanted = {sid for _w, ids in linked.values() for sid in ids}
+    by_session = {}
+    if wanted:
+        for rec in collect_records(None, today, wanted)[1]:
+            by_session.setdefault(rec[10], []).append(rec)
+    updated = []
+    for wid, (w, ids) in linked.items():
+        usage = {**sum_records([r for sid in ids for r in by_session.get(sid, [])], pricing), "source": "sessions"}
+        if w.get("sessions") == ids and w.get("usage") == usage:
+            continue
+        with edit_worker(wid) as cur:
+            cur["sessions"] = ids
+            cur["usage"] = usage
+        updated.append(wid)
+    return {"today": today_out, "workers_updated": updated}
+
+
+def copy_to_clipboard(text):
+    commands = (
+        ["pbcopy"],
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    )
+    for cmd in commands:
+        try:
+            proc = subprocess.run(cmd, input=text, text=True, capture_output=True, timeout=5)
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return False
+
+
+def desktop_notify(title, body, steps):
+    """Show a system notification; clicking it raises Herdr and runs the steps."""
+    cmd = ["notify-send", "--app-name=Herdr", f"--icon={HERDR_ICON}"]
+    if steps:
+        cmd.append("--action=default=Open")
+    try:
+        # --action waits for the click; stop listening after ten minutes.
+        proc = subprocess.run([*cmd, "--", title, body], capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        return {"ok": True, "opened": False}
+    except OSError:
+        return {"ok": False, "opened": False, "error": "notify-send unavailable"}
+    if proc.returncode != 0:
+        return {"ok": False, "opened": False, "error": proc.stderr.strip() or "notify-send failed"}
+    if proc.stdout.strip() != "default":
+        return {"ok": True, "opened": False}
+    try:
+        subprocess.run(["hyprctl", "dispatch", 'hl.dsp.focus({ window = "class:^(herdr-app)$" })'], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for name, step_args in steps:
+        try:
+            subprocess.run([HERDR_APP, "do", name, json.dumps(step_args)], capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return {"ok": True, "opened": True}
+
+
+def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
+    today = datetime.datetime.now().astimezone().date()
+    if from_str or to_str:
+        start_date = datetime.date.fromisoformat(from_str) if from_str else datetime.date(2020, 1, 1)
+        end_date = datetime.date.fromisoformat(to_str) if to_str else today
+        if start_date > end_date:
+            start_date, end_date = end_date, start_date
+        label = "custom"
+    elif range_name == "all":
+        start_date = None
+        end_date = today
+        label = "all"
+    else:
+        presets = {"today": 1, "7d": 7, "14d": 14, "30d": 30, "90d": 90}
+        n = presets.get(range_name) if range_name in presets else (int(days) if days else 14)
+        n = max(1, min(3650, n))
+        start_date = today - datetime.timedelta(days=n - 1)
+        end_date = today
+        label = range_name if range_name in presets else f"{n}d"
+
+    cfg = load_config()
+    pricing = cfg.get("pricing") if isinstance(cfg.get("pricing"), dict) else DEFAULT_PRICING
+    sources_available, records = collect_records(start_date, end_date)
 
     if start_date is None:
         if records:
@@ -507,25 +856,28 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
         d = (start_date + datetime.timedelta(days=i)).isoformat()
         by_day[d] = {
             "date": d, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "total": 0,
-            "est_cost_usd": 0.0, "has_cost": False,
+            "est_cost_usd": 0.0, "has_cost": False, "has_unpriced": False, "cache_savings_usd": 0.0,
             "claude_total": 0, "opencode_total": 0, "gemini_total": 0, "messages": 0,
         }
     by_model = {}
     by_project = {}
     by_source = {
-        s: {"source": s, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "total": 0, "est_cost_usd": 0.0, "has_cost": False, "has_unpriced": False, "messages": 0}
+        s: {
+            "source": s, "clients": set(), "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "total": 0,
+            "est_cost_usd": 0.0, "cache_savings_usd": 0.0, "has_cost": False, "has_unpriced": False, "messages": 0,
+        }
         for s in ("claude", "opencode", "gemini")
     }
     unpriced_models = set()
 
-    for source, d, model, inp, out, cr, cw_5m, cw_1h, rec_cost, proj in records:
+    for source, d, model, inp, out, cr, cw_5m, cw_1h, rec_cost, proj, _session, ts_utc, client in records:
         day_str = d.isoformat()
         if day_str not in by_day:
             continue
         cw = cw_5m + cw_1h
         cache = cr + cw
         total = inp + out
-        est_val, priced = estimate_cost(model, inp, out, cr, cw_5m, cw_1h, rec_cost, pricing)
+        est_val, savings_val, priced = price_record(model, inp, out, cr, cw_5m, cw_1h, rec_cost, pricing, ts_utc=ts_utc)
         rec = by_day[day_str]
         rec["input"] += inp
         rec["output"] += out
@@ -537,8 +889,12 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
         rec[f"{source}_total"] += total
         if priced and est_val is not None:
             rec["est_cost_usd"] += est_val
+            rec["cache_savings_usd"] += savings_val
             rec["has_cost"] = True
+        elif total > 0 or cache > 0:
+            rec["has_unpriced"] = True
         src = by_source[source]
+        src["clients"].add(client or source)
         src["input"] += inp
         src["output"] += out
         src["cache_read"] += cr
@@ -548,11 +904,19 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
         src["messages"] += 1
         if priced and est_val is not None:
             src["est_cost_usd"] += est_val
+            src["cache_savings_usd"] += savings_val
             src["has_cost"] = True
         elif total > 0 or cache > 0:
             src["has_unpriced"] = True
         mkey = model or "unknown"
-        mrec = by_model.setdefault(mkey, {"model": mkey, "source": source, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "total": 0, "est_cost_usd": 0.0, "priced": False, "messages": 0})
+        mrec = by_model.setdefault(
+            mkey,
+            {
+                "model": mkey, "source": source, "clients": set(), "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+                "cache": 0, "total": 0, "est_cost_usd": 0.0, "cache_savings_usd": 0.0, "priced": False, "messages": 0,
+            },
+        )
+        mrec["clients"].add(client or source)
         mrec["input"] += inp
         mrec["output"] += out
         mrec["cache_read"] += cr
@@ -562,11 +926,18 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
         mrec["messages"] += 1
         if priced and est_val is not None:
             mrec["est_cost_usd"] += est_val
+            mrec["cache_savings_usd"] += savings_val
             mrec["priced"] = True
         elif total > 0 or cache > 0:
             unpriced_models.add(mkey)
         pkey = proj or "unspecified"
-        prec = by_project.setdefault(pkey, {"project": pkey, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "total": 0, "est_cost_usd": 0.0, "has_cost": False, "has_unpriced": False, "messages": 0, "sources": set()})
+        prec = by_project.setdefault(
+            pkey,
+            {
+                "project": pkey, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "total": 0,
+                "est_cost_usd": 0.0, "cache_savings_usd": 0.0, "has_cost": False, "has_unpriced": False, "messages": 0, "sources": set(),
+            },
+        )
         prec["input"] += inp
         prec["output"] += out
         prec["cache_read"] += cr
@@ -577,17 +948,24 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
         prec["sources"].add(source)
         if priced and est_val is not None:
             prec["est_cost_usd"] += est_val
+            prec["cache_savings_usd"] += savings_val
             prec["has_cost"] = True
         elif total > 0 or cache > 0:
             prec["has_unpriced"] = True
 
-    series = [by_day[k] for k in sorted(by_day.keys())]
-    chart_series = bucket_series(series, max_bars=28)
+    raw_series = [by_day[k] for k in sorted(by_day.keys())]
+    chart_series = bucket_series(raw_series, max_bars=28)
+    series = [
+        {**r, "cache_savings_usd": round(r["cache_savings_usd"], 4)}
+        for r in raw_series
+    ]
     models = sorted(
         [
             {
                 **m,
+                "clients": sorted(m["clients"]),
                 "cache_hit_pct": calc_cache_hit_pct(m["input"], m["cache_read"], m["cache_write"]),
+                "cache_savings_usd": round(m["cache_savings_usd"], 4),
                 "est_cost_usd": round(m["est_cost_usd"], 4) if m["priced"] else None,
             }
             for m in by_model.values()
@@ -596,16 +974,21 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
         key=lambda x: x["total"] + x["cache"] * 0.0,
         reverse=True,
     )[:12]
+    all_projects = [
+        p for p in by_project.values()
+        if p["total"] > 0 or p["cache"] > 0
+    ]
+    proj_map = {p["project"]: p for p in all_projects}
     projects = sorted(
         [
             {
                 **p,
                 "sources": sorted(p["sources"]),
                 "cache_hit_pct": calc_cache_hit_pct(p["input"], p["cache_read"], p["cache_write"]),
+                "cache_savings_usd": round(p["cache_savings_usd"], 4),
                 "est_cost_usd": round(p["est_cost_usd"], 4) if p["has_cost"] else None,
             }
-            for p in by_project.values()
-            if p["total"] > 0 or p["cache"] > 0
+            for p in all_projects
         ],
         key=lambda x: (x["est_cost_usd"] or 0.0, x["total"]),
         reverse=True,
@@ -613,24 +996,77 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
     src_out = [
         {
             **by_source[s],
+            "clients": sorted(by_source[s]["clients"]),
             "cache_hit_pct": calc_cache_hit_pct(by_source[s]["input"], by_source[s]["cache_read"], by_source[s]["cache_write"]),
+            "cache_savings_usd": round(by_source[s]["cache_savings_usd"], 4),
             "est_cost_usd": round(by_source[s]["est_cost_usd"], 4) if by_source[s]["has_cost"] else None,
         }
         for s in sources_available
     ]
+    by_worker = []
+    for w in load_workers():
+        wu = w.get("usage") if isinstance(w.get("usage"), dict) else {}
+        w_inp = int(wu.get("input_tokens") or 0)
+        w_out = int(wu.get("output_tokens") or 0)
+        w_cache = int(wu.get("cache_tokens") or 0)
+        w_total = w_inp + w_out
+        w_proj = project_label(w.get("cwd")) if w.get("cwd") else (w.get("project") or "")
+        if w_total > 0:
+            w_cost = wu.get("cost_usd")
+            by_worker.append({
+                "worker_id": w["id"],
+                "name": w.get("name") or w["id"],
+                "project": w_proj or "unspecified",
+                "kanban_col": w.get("kanban_col") or "queued",
+                "attribution": "recorded",
+                "usage_source": str(wu.get("source") or "manual"),
+                "input": w_inp,
+                "output": w_out,
+                "cache": w_cache,
+                "total": w_total,
+                "est_cost_usd": round(float(w_cost), 4) if isinstance(w_cost, (int, float)) else None,
+            })
+        elif w_proj and w_proj in proj_map:
+            pm = proj_map[w_proj]
+            by_worker.append({
+                "worker_id": w["id"],
+                "name": w.get("name") or w["id"],
+                "project": w_proj,
+                "kanban_col": w.get("kanban_col") or "queued",
+                "attribution": "project",
+                "usage_source": "project_rollup",
+                "input": pm["input"],
+                "output": pm["output"],
+                "cache": pm["cache"],
+                "total": pm["total"],
+                "est_cost_usd": round(pm["est_cost_usd"], 4) if pm["has_cost"] else None,
+            })
+    by_worker.sort(key=lambda x: (x["est_cost_usd"] or 0.0, x["total"]), reverse=True)
+    by_worker = by_worker[:12]
+
     today_str = today.isoformat()
-    today_rec = by_day.get(today_str, {"date": today_str, "total": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cache": 0, "messages": 0, "est_cost_usd": 0.0, "has_cost": False})
-    total_input = sum(r["input"] for r in series)
-    total_output = sum(r["output"] for r in series)
-    total_cache_read = sum(r["cache_read"] for r in series)
-    total_cache_write = sum(r["cache_write"] for r in series)
+    today_rec = (
+        {**by_day[today_str], "cache_savings_usd": round(by_day[today_str]["cache_savings_usd"], 4)}
+        if today_str in by_day
+        else {
+            "date": today_str, "total": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+            "cache": 0, "messages": 0, "est_cost_usd": 0.0, "has_cost": False, "has_unpriced": False,
+            "cache_savings_usd": 0.0,
+        }
+    )
+    total_input = sum(r["input"] for r in raw_series)
+    total_output = sum(r["output"] for r in raw_series)
+    total_cache_read = sum(r["cache_read"] for r in raw_series)
+    total_cache_write = sum(r["cache_write"] for r in raw_series)
     total_cache = total_cache_read + total_cache_write
     total_tokens = total_input + total_output
-    total_messages = sum(r["messages"] for r in series)
-    est_cost_total = sum(r["est_cost_usd"] for r in series) if any(r["has_cost"] for r in series) else None
+    total_messages = sum(r["messages"] for r in raw_series)
+    est_cost_total = sum(r["est_cost_usd"] for r in raw_series) if any(r["has_cost"] for r in raw_series) else None
+    cache_savings_total = sum(r["cache_savings_usd"] for r in raw_series)
+    updated_at = now_iso()
 
     result = {
-        "updated_at": now_iso(),
+        "updated_at": updated_at,
         "range": label,
         "from_date": start_date.isoformat(),
         "to_date": end_date.isoformat(),
@@ -647,6 +1083,7 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
             "cache_write": total_cache_write,
             "cache": total_cache,
             "cache_hit_pct": calc_cache_hit_pct(total_input, total_cache_read, total_cache_write),
+            "cache_savings_usd": round(cache_savings_total, 4),
             "messages": total_messages,
             "est_cost_usd": round(est_cost_total, 4) if est_cost_total is not None else None,
             "unpriced_models": sorted(unpriced_models),
@@ -654,9 +1091,12 @@ def scan_usage(range_name=None, from_str=None, to_str=None, days=None):
         "by_source": src_out,
         "by_model": models,
         "by_project": projects,
+        "by_worker": by_worker,
         "note": "API-equivalent estimated cost from config.json pricing (unpriced custom aliases excluded).",
     }
     atomic_write_json(USAGE_CACHE_PATH, result)
+    if start_date <= today <= end_date:
+        atomic_write_json(TODAY_CACHE_PATH, today_cache_from_usage(today_rec, updated_at))
     return result
 
 
@@ -697,33 +1137,44 @@ def format_usage_export(usage, fmt):
         "",
         f"- **Tokens (in+out):** {int(totals.get('tokens') or 0):,} (in {int(totals.get('input') or 0):,} / out {int(totals.get('output') or 0):,})",
         f"- **Cached:** {int(totals.get('cache') or 0):,} (read {int(totals.get('cache_read') or 0):,} / write {int(totals.get('cache_write') or 0):,}, hit {_pct(totals.get('cache_hit_pct'))})",
+        f"- **Cache savings (est.):** {_usd(totals.get('cache_savings_usd'))}",
         f"- **Est. cost (API equiv.):** {_usd(totals.get('est_cost_usd'))}",
         f"- **Turns:** {int(totals.get('messages') or 0):,}",
         "",
         "## By agent",
-        "| Agent | Turns | Input | Output | Cached | Hit % | Est. cost |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Agent | Turns | Input | Output | Cached | Hit % | Saved | Est. cost |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for s in usage.get("by_source") or []:
         plus = "+" if s.get("has_unpriced") and s.get("est_cost_usd") is not None else ""
-        lines.append(f"| {s['source']} | {s['messages']:,} | {s['input']:,} | {s['output']:,} | {s['cache']:,} | {_pct(s.get('cache_hit_pct'))} | {_usd(s.get('est_cost_usd'))}{plus} |")
+        lines.append(f"| {s['source']} | {s['messages']:,} | {s['input']:,} | {s['output']:,} | {s['cache']:,} | {_pct(s.get('cache_hit_pct'))} | {_usd(s.get('cache_savings_usd'))} | {_usd(s.get('est_cost_usd'))}{plus} |")
     lines += [
         "",
         "## By project",
-        "| Project | Turns | In+Out | Cached | Hit % | Est. cost |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| Project | Turns | In+Out | Cached | Hit % | Saved | Est. cost |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for p in usage.get("by_project") or []:
         plus = "+" if p.get("has_unpriced") and p.get("est_cost_usd") is not None else ""
-        lines.append(f"| {p['project']} | {p['messages']:,} | {p['total']:,} | {p['cache']:,} | {_pct(p.get('cache_hit_pct'))} | {_usd(p.get('est_cost_usd'))}{plus} |")
+        lines.append(f"| {p['project']} | {p['messages']:,} | {p['total']:,} | {p['cache']:,} | {_pct(p.get('cache_hit_pct'))} | {_usd(p.get('cache_savings_usd'))} | {_usd(p.get('est_cost_usd'))}{plus} |")
     lines += [
         "",
         "## By model",
-        "| Model | Agent | In+Out | Cached | Hit % | Est. cost |",
-        "|---|---|---:|---:|---:|---:|",
+        "| Model | Agent | In+Out | Cached | Hit % | Saved | Est. cost |",
+        "|---|---|---:|---:|---:|---:|---:|",
     ]
     for m in usage.get("by_model") or []:
-        lines.append(f"| {m['model']} | {m['source']} | {m['total']:,} | {m['cache']:,} | {_pct(m.get('cache_hit_pct'))} | {_usd(m.get('est_cost_usd'))} |")
+        lines.append(f"| {m['model']} | {m['source']} | {m['total']:,} | {m['cache']:,} | {_pct(m.get('cache_hit_pct'))} | {_usd(m.get('cache_savings_usd'))} | {_usd(m.get('est_cost_usd'))} |")
+    workers = usage.get("by_worker") or []
+    if workers:
+        lines += [
+            "",
+            "## By worker",
+            "| Worker | Attribution | Project | In+Out | Cached | Est. cost |",
+            "|---|---|---|---:|---:|---:|",
+        ]
+        for w in workers:
+            lines.append(f"| {w['name']} ({w['worker_id']}) | {w.get('attribution', 'project')} | {w.get('project', '')} | {int(w.get('total') or 0):,} | {int(w.get('cache') or 0):,} | {_usd(w.get('est_cost_usd'))} |")
     unp = totals.get("unpriced_models") or []
     if unp:
         lines += ["", f"_Unpriced models: {', '.join(unp)}_"]
@@ -820,12 +1271,25 @@ def build_state():
     workers = load_workers()
     gh = read_json(GH_CACHE_PATH, {"updated_at": None, "prs": [], "issues": [], "error": None})
     usage = read_json(USAGE_CACHE_PATH, None)
+    today_str = datetime.datetime.now().astimezone().date().isoformat()
+    today = read_json(TODAY_CACHE_PATH, None)
+    if not isinstance(today, dict) or today.get("date") != today_str:
+        today = None
+    u_today = usage.get("today") if isinstance(usage, dict) else None
+    if isinstance(u_today, dict) and u_today.get("date") == today_str:
+        u_total = int(u_today.get("input") or 0) + int(u_today.get("output") or 0) + int(u_today.get("cache") or 0)
+        t_total = (int(today.get("input_tokens") or 0) + int(today.get("output_tokens") or 0) + int(today.get("cache_tokens") or 0)) if today else -1
+        u_ts = str(usage.get("updated_at") or "")
+        t_ts = str(today.get("updated_at") or "") if today else ""
+        if today is None or u_total > t_total or (u_total == t_total and u_ts > t_ts):
+            today = today_cache_from_usage(u_today, u_ts or now_iso())
     return {
         "config": cfg,
         "inbox": inbox,
         "workers": workers,
         "gh": gh,
         "usage": usage,
+        "today": today,
         "summary": {
             "inbox_pending": sum(1 for i in inbox if i.get("status") == "pending"),
             "workers_tracked": len(workers),
@@ -845,7 +1309,7 @@ def main():
     sub.add_parser("state")
     sub.add_parser("gh-sync")
     p_us = sub.add_parser("usage-scan")
-    p_us.add_argument("--range", dest="range_name", choices=["7d", "14d", "30d", "90d", "all"])
+    p_us.add_argument("--range", dest="range_name", choices=["today", "7d", "14d", "30d", "90d", "all"])
     p_us.add_argument("--from", dest="from_date")
     p_us.add_argument("--to", dest="to_date")
     p_us.add_argument("--days", type=int)
@@ -864,6 +1328,16 @@ def main():
     p_sp.add_argument("--cache-read", type=float, default=0.0)
     p_sp.add_argument("--cache-write-5m", type=float)
     p_sp.add_argument("--cache-write-1h", type=float)
+
+    p_sb = sub.add_parser("set-budget")
+    p_sb.add_argument("usd", type=float, help="daily budget in USD; 0 removes it")
+
+    sub.add_parser("usage-live")
+
+    p_dn = sub.add_parser("desktop-notify")
+    p_dn.add_argument("--title", required=True)
+    p_dn.add_argument("--body", default="")
+    p_dn.add_argument("--steps-json", default="[]", help='app commands to run on click: [["agent.focus", {...}]]')
 
     p_ue = sub.add_parser("usage-export")
     p_ue.add_argument("--format", choices=["csv", "json", "md"], default="md")
@@ -966,18 +1440,23 @@ def main():
         cfg["pricing"] = pricing
         atomic_write_json(CONFIG_PATH, cfg)
         out = {"ok": True, "model": args.model.strip(), "pricing": pricing[args.model.strip()]}
+    elif args.cmd == "set-budget":
+        if not 0 <= args.usd < 1_000_000:
+            raise SystemExit("budget must be a non-negative amount in USD")
+        cfg = load_config()
+        cfg["daily_budget_usd"] = round(args.usd, 2) or None
+        atomic_write_json(CONFIG_PATH, cfg)
+        out = {"ok": True, "daily_budget_usd": cfg["daily_budget_usd"]}
+    elif args.cmd == "usage-live":
+        out = refresh_live_usage()
+    elif args.cmd == "desktop-notify":
+        out = desktop_notify(args.title, args.body, json.loads(args.steps_json))
     elif args.cmd == "usage-export":
         usage = read_json(USAGE_CACHE_PATH)
         if not usage:
             usage = scan_usage(range_name="14d")
         content = format_usage_export(usage, args.format)
-        copied = False
-        if args.copy:
-            try:
-                proc = subprocess.run(["wl-copy"], input=content, text=True, timeout=5)
-                copied = proc.returncode == 0
-            except Exception:
-                copied = False
+        copied = copy_to_clipboard(content) if args.copy else False
         exp_dir = os.path.join(BASE, "exports")
         os.makedirs(exp_dir, exist_ok=True)
         fname = f"usage-{usage.get('range', 'custom')}-{usage.get('from_date', 'na')}_{usage.get('to_date', 'na')}.{args.format}"
@@ -1016,51 +1495,48 @@ def main():
     elif args.cmd == "inbox-delete":
         out = append_event("inbox.delete", {"id": args.id})
     elif args.cmd == "worker-upsert":
-        w = load_worker(args.id)
-        ts = now_iso()
-        if args.name is not None:
-            w["name"] = args.name
-        if args.project is not None:
-            w["project"] = args.project
-        if args.cwd is not None:
-            w["cwd"] = args.cwd
-        if args.task_id is not None:
-            w["task_id"] = args.task_id
-        if args.kanban_col is not None:
-            w["kanban_col"] = args.kanban_col
-        if args.release_state is not None:
-            w["release_state"] = args.release_state
-        if args.summary is not None:
-            w["summary"] = args.summary
-        if args.prompt:
-            w.setdefault("prompts", []).append({"ts": ts, "from": args.prompt_from, "text": args.prompt})
-            w["prompts"] = w["prompts"][-60:]
-        if args.lineage_event:
-            w.setdefault("lineage", []).append({"ts": ts, "actor": args.lineage_actor, "event": args.lineage_event, "ref": args.lineage_ref, "note": args.summary or ""})
-            w["lineage"] = w["lineage"][-100:]
-        w["updated_at"] = ts
-        atomic_write_json(worker_path(args.id), w)
+        with edit_worker(args.id) as w:
+            ts = now_iso()
+            if args.name is not None:
+                w["name"] = args.name
+            if args.project is not None:
+                w["project"] = args.project
+            if args.cwd is not None:
+                w["cwd"] = args.cwd
+            if args.task_id is not None:
+                w["task_id"] = args.task_id
+            if args.kanban_col is not None:
+                w["kanban_col"] = args.kanban_col
+            if args.release_state is not None:
+                w["release_state"] = args.release_state
+            if args.summary is not None:
+                w["summary"] = args.summary
+            if args.prompt:
+                w.setdefault("prompts", []).append({"ts": ts, "from": args.prompt_from, "text": args.prompt})
+                w["prompts"] = w["prompts"][-60:]
+            if args.lineage_event:
+                w.setdefault("lineage", []).append({"ts": ts, "actor": args.lineage_actor, "event": args.lineage_event, "ref": args.lineage_ref, "note": args.summary or ""})
+                w["lineage"] = w["lineage"][-100:]
+            w["updated_at"] = ts
         append_event("worker.upsert", {"id": args.id, "kanban_col": w["kanban_col"], "event": args.lineage_event or "update"})
         out = w
     elif args.cmd == "worker-log":
-        w = load_worker(args.id)
-        ts = now_iso()
-        w.setdefault("lineage", []).append({"ts": ts, "actor": args.actor, "event": args.event, "ref": args.ref, "note": args.text})
-        w["lineage"] = w["lineage"][-100:]
-        w["updated_at"] = ts
-        atomic_write_json(worker_path(args.id), w)
+        with edit_worker(args.id) as w:
+            ts = now_iso()
+            w.setdefault("lineage", []).append({"ts": ts, "actor": args.actor, "event": args.event, "ref": args.ref, "note": args.text})
+            w["lineage"] = w["lineage"][-100:]
+            w["updated_at"] = ts
         out = w
     elif args.cmd == "worker-usage":
-        w = load_worker(args.id)
-        u = w.setdefault("usage", {"input_tokens": 0, "output_tokens": 0, "cache_tokens": 0, "cost_usd": None, "source": args.source})
-        u["input_tokens"] = int(u.get("input_tokens") or 0) + args.input
-        u["output_tokens"] = int(u.get("output_tokens") or 0) + args.output
-        u["cache_tokens"] = int(u.get("cache_tokens") or 0) + args.cache
-        if args.cost is not None:
-            u["cost_usd"] = round((float(u["cost_usd"]) if u.get("cost_usd") is not None else 0.0) + args.cost, 6)
-        u["source"] = args.source
-        w["updated_at"] = now_iso()
-        atomic_write_json(worker_path(args.id), w)
+        with edit_worker(args.id) as w:
+            u = w.setdefault("usage", {"input_tokens": 0, "output_tokens": 0, "cache_tokens": 0, "cost_usd": None, "source": args.source})
+            u["input_tokens"] = int(u.get("input_tokens") or 0) + args.input
+            u["output_tokens"] = int(u.get("output_tokens") or 0) + args.output
+            u["cache_tokens"] = int(u.get("cache_tokens") or 0) + args.cache
+            if args.cost is not None:
+                u["cost_usd"] = round((float(u["cost_usd"]) if u.get("cost_usd") is not None else 0.0) + args.cost, 6)
+            u["source"] = args.source
+            w["updated_at"] = now_iso()
         out = w
     else:
         raise SystemExit(f"unknown cmd: {args.cmd}")
